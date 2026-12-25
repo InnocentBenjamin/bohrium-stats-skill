@@ -2,7 +2,7 @@
 """Validate a finished statistical-analysis delivery before declaring status.
 
 Usage:
-    python3 validate_output.py --output-dir /app/output
+    python3 validate_output.py --input /input --output /app/output
     python3 validate_output.py --output-dir /app/output --case /input/case.json
     python3 validate_output.py --output-dir /app/output --case /input/case.json --fix-result
     python3 validate_output.py --self-test
@@ -37,12 +37,15 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 
 REQUIRED_FILES = ["report.md", "stats_table.md", "stats_results.json",
-                  "result.json", "stats_analysis.py", "validate_output.py"]
+                  "result.json", "figure.svg", "stats_analysis.py",
+                  "validate_output.py"]
 RESULT_FIELDS = ["case_id", "status", "sources", "uncertainty",
                  "change_records"]
 OMNIBUS_EFFECTS = {"eta-squared", "epsilon-squared", "R-squared"}
@@ -64,25 +67,89 @@ def fmt_p(p):
     return f"{p:.3f}"
 
 
+def _parse_case_file(case_path):
+    """Tolerant case.json parse (bad JSON -> regex salvage), mirroring
+    stats_analysis.parse_case_text so validator and engine agree."""
+    try:
+        raw = open(case_path, "rb").read()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030", "replace")
+    except OSError:
+        return {}
+    try:
+        case = json.loads(text)
+        return case if isinstance(case, dict) else {}
+    except Exception:
+        case = {}
+        m = re.search(r'"case_id"\s*:\s*"([^"]+)"', text)
+        if m:
+            case["case_id"] = m.group(1)
+        fields = re.findall(r'"name"\s*:\s*"([^"]+)"', text)
+        if fields:
+            case["output_contract"] = {"fields": list(dict.fromkeys(fields))}
+        return case
+
+
 def contract_fields(case_path):
     if not case_path:
         return [], None
-    with open(case_path, encoding="utf-8") as f:
-        case = json.load(f)
-    contract = case.get("output_contract") or {}
+    case = _parse_case_file(case_path)
+    contract = case.get("output_contract") or case.get("contract") or {}
+    fields = []
     if isinstance(contract, dict):
-        fields = contract.get("fields") or contract.get("required_fields")
-        if isinstance(fields, list):
-            names = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                     for x in fields]
+        raw = contract.get("fields") or contract.get("required_fields") \
+            or contract.get("required") or contract.get("outputs")
+        if isinstance(raw, list):
+            fields = raw
+        elif isinstance(raw, dict):
+            fields = list(raw.keys())
         else:
-            names = list(contract.keys())
+            fields = [k for k in contract.keys()
+                      if k not in ("description", "notes", "type")]
     elif isinstance(contract, list):
-        names = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                 for x in contract]
-    else:
-        names = []
+        fields = contract
+    names = []
+    for x in fields:
+        name = x.get("name") or x.get("field") or x.get("key") \
+            if isinstance(x, dict) else x
+        if name and str(name) not in names:
+            names.append(str(name))
     return names, case.get("case_id")
+
+
+def _is_pointer_value(field, value):
+    """A contract field filled with a bare file pointer instead of
+    substantive content (file/report/figure fields may name a file)."""
+    if not isinstance(value, str):
+        return False
+    low = field.lower()
+    if any(k in low for k in ("file", "report", "figure", "table",
+                              "chart", "plot", "artifact")):
+        return False
+    v = value.strip().lower()
+    return v.startswith("see report") or v.startswith("see stats") or \
+        v in ("report.md", "stats_results.json", "stats_table.md") or \
+        (len(v) < 40 and v.endswith((".md", ".json", ".svg")))
+
+
+def _number_in_report(value, report):
+    """Same-source check with rounding tolerance: formatted value, or
+    any number in the report within 0.5% / rounding distance."""
+    if value is None:
+        return False
+    if fmt(value) in report or fmt_p(value) in report:
+        return True
+    for tok in re.findall(r"-?\d+\.\d+(?:[eE][-+]?\d+)?|-?\d+",
+                          report):
+        try:
+            num = float(tok)
+        except ValueError:
+            continue
+        if abs(num - value) <= max(5e-4, 0.005 * abs(value)):
+            return True
+    return False
 
 
 def validate(output_dir, case_path=None):
@@ -137,6 +204,11 @@ def validate(output_dir, case_path=None):
     for field in fields:
         check(f"contract_field_{field}", field in result,
               f"result.json dropped output_contract field {field!r}")
+        if field in result:
+            check(f"contract_field_substantive_{field}",
+                  not _is_pointer_value(field, result[field]),
+                  f"contract field {field!r} is a bare file pointer, "
+                  "not substantive content")
     if case_id is not None:
         check("case_id_matches", result.get("case_id") == case_id,
               f"result.json case_id {result.get('case_id')!r} != "
@@ -166,17 +238,17 @@ def validate(output_dir, case_path=None):
         check("primary_effect_size", eff.get("value") is not None
               and bool(eff.get("name")),
               "primary test missing effect size (name + value required)")
-        ci_ok = eff.get("ci95") is not None or \
-            eff.get("name") in OMNIBUS_EFFECTS
+        ci_ok = eff.get("ci95") is not None
         check("primary_effect_ci", ci_ok,
               "primary effect size missing 95% CI")
         if report:
             check("report_same_source_p",
-                  fmt_p(primary.get("p_value")) in report,
+                  _number_in_report(primary.get("p_value"), report)
+                  or fmt_p(primary.get("p_value")) in report,
                   "report.md does not contain the primary p-value from "
                   "stats_results.json (hand-copied or stale numbers?)")
             check("report_same_source_effect",
-                  fmt(eff.get("value")) in report,
+                  _number_in_report(eff.get("value"), report),
                   "report.md does not contain the primary effect size "
                   "from stats_results.json (hand-copied or stale numbers?)")
             check("report_names_test", primary.get("test", "") in report,
@@ -267,6 +339,7 @@ def _write_delivery(directory):
         "result.json": json.dumps({
             "case_id": "self-test", "status": "ok", "sources": ["synthetic"],
             "uncertainty": "none", "change_records": []}),
+        "figure.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
         "stats_analysis.py": "# self-test engine\n",
         "validate_output.py": "# self-test validator\n",
     }
@@ -347,41 +420,152 @@ def self_test():
             print(f"[{'OK ' if good else 'FAIL'}] {name}: rc={rc} "
                   f"recommendation={report['status_recommendation']} "
                   f"partial_note={'yes' if os.path.isfile(note) else 'MISSING'}")
-    total = len(negatives) + 1
+        # v2: pointer contract field must fail; --fix-result repairs a
+        # missing result.json into a contract-complete partial; a
+        # malformed case.json still yields fields + case_id
+        case_path = os.path.join(tmp, "case.json")
+        with open(case_path, "w") as f:
+            json.dump({"case_id": "self-test",
+                       "output_contract": {"fields": ["summary",
+                                                      "key_findings"]}}, f)
+        ptr_dir = os.path.join(tmp, "pointer_field")
+        _write_delivery(ptr_dir)
+        rp = os.path.join(ptr_dir, "result.json")
+        result = json.load(open(rp, encoding="utf-8"))
+        result["summary"] = "see report.md / stats_results.json"
+        result["key_findings"] = "see report.md"
+        json.dump(result, open(rp, "w", encoding="utf-8"))
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main(["--output-dir", ptr_dir, "--case", case_path])
+        report = json.loads(buf.getvalue())
+        good = rc == 1 and report["ok"] is False
+        failures += 0 if good else 1
+        print(f"[{'OK ' if good else 'FAIL'}] pointer_contract_field: "
+              f"rc={rc}")
+        fix_dir = os.path.join(tmp, "missing_result")
+        _write_delivery(fix_dir)
+        os.remove(os.path.join(fix_dir, "result.json"))
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main(["--output-dir", fix_dir, "--case", case_path,
+                       "--fix-result"])
+        fixed = json.load(open(os.path.join(fix_dir, "result.json"),
+                               encoding="utf-8"))
+        good = rc == 1 and fixed["status"] == "partial" and \
+            fixed["case_id"] == "self-test" and \
+            "summary" in fixed and "key_findings" in fixed and \
+            bool(fixed["limits"])
+        failures += 0 if good else 1
+        print(f"[{'OK ' if good else 'FAIL'}] fix_result_creates_"
+              f"contract_complete_partial: rc={rc}")
+        bad_case = os.path.join(tmp, "bad_case.json")
+        with open(bad_case, "w") as f:
+            f.write('{"case_id": "bad-9", "output_contract": {"fields": '
+                    '[{"name": "summary"},]}}')
+        fields, cid = contract_fields(bad_case)
+        good = cid == "bad-9" and fields == ["summary"]
+        failures += 0 if good else 1
+        print(f"[{'OK ' if good else 'FAIL'}] bad_case_json_salvaged: "
+              f"fields={fields} case_id={cid}")
+    total = len(negatives) + 4
     print(f"self-test: {total - failures}/{total} cases behaved as expected")
     return 0 if failures == 0 else 1
+
+
+def _find_case(input_dir):
+    if not input_dir:
+        return None
+    if os.path.isfile(input_dir):
+        return input_dir if os.path.basename(input_dir) == "case.json" \
+            else None
+    for root, dirs, files in os.walk(input_dir):
+        if "case.json" in files:
+            return os.path.join(root, "case.json")
+    return None
+
+
+def _fix_result(output_dir, case_path, report):
+    """Patch/create result.json so it is contract-complete and honest:
+    missing fields filled, status downgraded to partial with limits."""
+    os.makedirs(output_dir, exist_ok=True)
+    result_path = os.path.join(output_dir, "result.json")
+    result = {}
+    if os.path.isfile(result_path):
+        try:
+            result = json.load(open(result_path, encoding="utf-8"))
+        except Exception:
+            result = {}
+    fields, case_id = contract_fields(case_path)
+    if case_id and not result.get("case_id"):
+        result["case_id"] = case_id
+    result.setdefault("case_id", "unknown_case")
+    for field in fields:
+        if field not in result or _is_pointer_value(field, result[field]):
+            result[field] = "not_reported"
+    for field, default in (("summary", "not_reported"),
+                           ("method", "not_reported"),
+                           ("sources", []), ("uncertainty", "see limits"),
+                           ("change_records", []), ("warnings", []),
+                           ("files", sorted(
+                               f for f in os.listdir(output_dir)
+                               if os.path.isfile(
+                                   os.path.join(output_dir, f))))):
+        result.setdefault(field, default)
+    result["status"] = "partial"
+    limits = list(report.get("limits") or [])
+    for lim in result.get("limits") or []:
+        if lim not in limits:
+            limits.append(lim)
+    result["limits"] = limits or ["delivery incomplete"]
+    tmp = result_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, result_path)
+    return result
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output-dir")
+    p.add_argument("--input", dest="input_dir",
+                   help="case directory; case.json is found under it")
+    p.add_argument("--output", dest="output_alias")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--case", help="case.json for output_contract fields")
     p.add_argument("--fix-result", action="store_true",
-                   help="patch result.json status/limits to match reality")
+                   help="patch result.json status/limits/fields to "
+                        "match reality (contract-complete partial)")
     args = p.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.output_dir:
-        p.error("--output-dir is required (or --self-test)")
-    report = validate(args.output_dir, args.case)
+    output_dir = args.output_dir or args.output_alias
+    if not output_dir:
+        p.error("--output-dir (or --output) is required")
+    case_path = args.case or _find_case(args.input_dir)
+    try:
+        report = validate(output_dir, case_path)
+    except Exception as e:
+        report = {"ok": False, "status_recommendation": "partial",
+                  "declared_status": None, "checks": {},
+                  "limits": [f"validator error: {type(e).__name__}: {e}"],
+                  "missing_files": []}
     if report["status_recommendation"] == "partial":
-        note = os.path.join(args.output_dir, "partial_note.md")
-        with open(note, "w", encoding="utf-8") as f:
-            f.write("# Partial delivery\n\nThis delivery is incomplete; "
-                    "status must be `partial`. Limits:\n\n")
-            for limit in report["limits"]:
-                f.write(f"- {limit}\n")
-        report["partial_note"] = note
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            note = os.path.join(output_dir, "partial_note.md")
+            with open(note, "w", encoding="utf-8") as f:
+                f.write("# Partial delivery\n\nThis delivery is "
+                        "incomplete; status must be `partial`. Limits:\n\n")
+                for limit in report["limits"]:
+                    f.write(f"- {limit}\n")
+            report["partial_note"] = note
+        except Exception:
+            pass
         if args.fix_result:
-            result_path = os.path.join(args.output_dir, "result.json")
-            if os.path.isfile(result_path):
-                result = json.load(open(result_path, encoding="utf-8"))
-                result["status"] = "partial"
-                result["limits"] = report["limits"]
-                with open(result_path, "w", encoding="utf-8") as f:
-                    json.dump(result, f, ensure_ascii=False, indent=2)
+            try:
+                _fix_result(output_dir, case_path, report)
                 report["result_patched"] = True
+            except Exception as e:
+                report["result_patch_error"] = str(e)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1
 

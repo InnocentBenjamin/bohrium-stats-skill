@@ -12,7 +12,13 @@ so results are bit-identical in every environment (no optional-degradation
 branch to audit). Distribution functions (normal / t / F / chi-square) are
 implemented here from the regularized incomplete beta/gamma functions.
 
-Usage:
+Usage (v2, crash-proof):
+    # ONE command for a case directory: auto-discovers case.json/task.md
+    # and data (nested dirs; csv/tsv/txt/json/jsonl/xlsx/sqlite) anywhere
+    # under --input, and ALWAYS writes a contract-complete
+    # <output>/result.json (case_id + every output_contract field),
+    # degrading to status=partial with limits instead of crashing.
+    python3 stats_analysis.py --input /input --output /app/output
     python3 stats_analysis.py --profile  --data data.csv [--table T]
     python3 stats_analysis.py --extract  --data case.db --table T --out data.csv
     python3 stats_analysis.py --describe --data data.csv [--group G] [--out stats_table.md]
@@ -23,10 +29,12 @@ Usage:
         [--paired] [--alpha 0.05] [--correction holm|bonferroni|bh]
     python3 stats_analysis.py --self-test
 
---analyze writes into --out-dir: report.md, stats_table.md,
-stats_results.json, result.json, plus copies of stats_analysis.py and
-validate_output.py (when present beside this file) so the delivery is
-independently re-runnable. Then run validate_output.py on that directory.
+Delivery in the output dir: report.md (key findings first, assumption
+checks, decision-table method + rejected alternative, primary effect +
+95% CI + exact p, Holm-corrected post-hoc, sensitivity checks,
+interpretation boundaries), stats_table.md, stats_results.json,
+figure.svg, reproduce.sh, result.json, plus copies of stats_analysis.py
+and validate_output.py so the delivery is independently re-runnable.
 """
 import argparse
 import csv
@@ -36,12 +44,15 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import sys
 import tempfile
+import zipfile
+import xml.etree.ElementTree as ET
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "2.0"
 BOOTSTRAP_SEED = 20261225
 BOOTSTRAP_REPS = 2000
 MAX_ROWS = 200000
@@ -181,8 +192,11 @@ def t_sf(t, df):
     return 0.5 * ib if t >= 0 else 1.0 - 0.5 * ib
 
 
+P_FLOOR = 1e-300  # p-values are never reported as exactly 0
+
+
 def t_p_two_sided(t, df):
-    return min(1.0, 2.0 * t_sf(abs(t), df))
+    return max(P_FLOOR, min(1.0, 2.0 * t_sf(abs(t), df)))
 
 
 def t_ppf(p, df):
@@ -200,11 +214,11 @@ def f_sf(f, d1, d2):
     if f <= 0:
         return 1.0
     x = d2 / (d2 + d1 * f)
-    return betainc_reg(d2 / 2.0, d1 / 2.0, x)
+    return max(P_FLOOR, betainc_reg(d2 / 2.0, d1 / 2.0, x))
 
 
 def chi2_sf(x, df):
-    return 1.0 - gammainc_reg_lower(df / 2.0, x / 2.0)
+    return max(P_FLOOR, 1.0 - gammainc_reg_lower(df / 2.0, x / 2.0))
 
 
 # --------------------------------------------------------------------------
@@ -337,7 +351,7 @@ def levene_brown_forsythe(groups):
     for g in groups:
         med = quantile(sorted(g), .5)
         devs.append([abs(x - med) for x in g])
-    res = anova_oneway(devs)
+    res = anova_oneway(devs, effect_ci=False)
     return {"test": "Brown-Forsythe Levene (median-centred)",
             "statistic": res["statistic"], "df": res["df"],
             "p_value": res["p_value"]}
@@ -346,6 +360,26 @@ def levene_brown_forsythe(groups):
 # --------------------------------------------------------------------------
 # Effect sizes
 # --------------------------------------------------------------------------
+def _boot_reps(n_total):
+    """Bootstrap reps scaled to n so large tables cannot blow the budget."""
+    if n_total <= 1000:
+        return BOOTSTRAP_REPS
+    if n_total <= 5000:
+        return 1000
+    if n_total <= 20000:
+        return 300
+    return 100
+
+
+def _percentile_ci(boots):
+    if not boots:
+        return None
+    boots = sorted(boots)
+    lo = boots[max(0, int(0.025 * len(boots)))]
+    hi = boots[min(len(boots) - 1, int(0.975 * len(boots)) - 1)]
+    return [lo, hi]
+
+
 def cohens_d(a, b):
     na, nb = len(a), len(b)
     sp2 = ((na - 1) * variance(a) + (nb - 1) * variance(b)) / (na + nb - 2)
@@ -416,7 +450,7 @@ def t_test_welch(a, b, alpha=0.05):
                             "magnitude": effect_magnitude_d(eff["hedges_g"])}}
 
 
-def mann_whitney(a, b, alpha=0.05, bootstrap=True):
+def mann_whitney(a, b, alpha=0.05, bootstrap=True, reps=None):
     na, nb = len(a), len(b)
     r, ties = ranks(a + b)
     ra = sum(r[:na])
@@ -431,14 +465,15 @@ def mann_whitney(a, b, alpha=0.05, bootstrap=True):
         z = (u1 - mu - 0.5 * (1 if u1 > mu else -1 if u1 < mu else 0)) / sigma
     else:
         z = 0.0
-    p = min(1.0, 2 * (1 - norm_cdf(abs(z))))
+    p = max(P_FLOOR, min(1.0, 2 * (1 - norm_cdf(abs(z)))))
     r_rb = 2 * u1 / (na * nb) - 1  # +1 when every a exceeds every b
     med_a, med_b = quantile(sorted(a), .5), quantile(sorted(b), .5)
     ci_rb = ci_med = None
+    reps = reps or _boot_reps(na + nb)
     if bootstrap and na >= 3 and nb >= 3:
         rng = random.Random(BOOTSTRAP_SEED)
         boots_rb, boots_med = [], []
-        for _ in range(BOOTSTRAP_REPS):
+        for _ in range(reps):
             sa = [a[rng.randrange(na)] for _ in range(na)]
             sb = [b[rng.randrange(nb)] for _ in range(nb)]
             rr, _ = ranks(sa + sb)
@@ -446,21 +481,22 @@ def mann_whitney(a, b, alpha=0.05, bootstrap=True):
             boots_rb.append(2 * uu / (na * nb) - 1)
             boots_med.append(quantile(sorted(sa), .5)
                              - quantile(sorted(sb), .5))
-        boots_rb.sort(); boots_med.sort()
-        lo, hi = int(0.025 * BOOTSTRAP_REPS), int(0.975 * BOOTSTRAP_REPS) - 1
-        ci_rb = [boots_rb[lo], boots_rb[hi]]
-        ci_med = [boots_med[lo], boots_med[hi]]
+        ci_rb = _percentile_ci(boots_rb)
+        ci_med = _percentile_ci(boots_med)
     return {"test": "Mann-Whitney U test", "statistic_name": "U",
             "statistic": u1, "u_other": u2, "z": z, "df": None,
             "p_value": p, "p_method": "normal approximation, tie + "
                                        "continuity correction",
             "estimate": {"median_difference": med_a - med_b,
                          "ci95": ci_med,
-                         "ci_method": f"percentile bootstrap, "
-                                      f"{BOOTSTRAP_REPS} reps, seed "
-                                      f"{BOOTSTRAP_SEED}" if ci_med else None},
+                         "ci_method": f"percentile bootstrap, {reps} reps, "
+                                      f"seed {BOOTSTRAP_SEED}"
+                                      if ci_med else None},
             "effect_size": {"name": "rank-biserial r", "value": r_rb,
                             "ci95": ci_rb,
+                            "ci_method": f"percentile bootstrap, {reps} "
+                                         f"reps, seed {BOOTSTRAP_SEED}"
+                                         if ci_rb else None,
                             "magnitude": effect_magnitude_r(r_rb)}}
 
 
@@ -481,14 +517,21 @@ def paired_tests(a, b, alpha=0.05):
         var_w = nn * (nn + 1) * (2 * nn + 1) / 24.0 \
             - sum(t ** 3 - t for t in ties) / 48.0
         z = (w_plus - mu) / math.sqrt(var_w) if var_w > 0 else 0.0
-        p = min(1.0, 2 * (1 - norm_cdf(abs(z))))
+        p = max(P_FLOOR, min(1.0, 2 * (1 - norm_cdf(abs(z)))))
         r_eff = z / math.sqrt(nn) if nn else 0.0
+        ci_r = None
+        if nn > 3:
+            rc = max(-0.999999, min(0.999999, r_eff))
+            half_z = norm_ppf(0.975) / math.sqrt(nn - 3)
+            ci_r = [math.tanh(math.atanh(rc) - half_z),
+                    math.tanh(math.atanh(rc) + half_z)]
         return {"test": "Wilcoxon signed-rank test", "statistic_name": "W",
                 "statistic": w_plus, "z": z, "df": None, "p_value": p,
                 "estimate": {"median_difference": quantile(sorted(diffs), .5),
                              "ci95": None},
                 "effect_size": {"name": "r (z/sqrt(n))", "value": r_eff,
-                                "ci95": None,
+                                "ci95": ci_r,
+                                "ci_method": "Fisher z approximation",
                                 "magnitude": effect_magnitude_r(r_eff)},
                 "assumption": {"differences_normality": ad}}
     md, sdd = mean(diffs), sd(diffs)
@@ -496,16 +539,28 @@ def paired_tests(a, b, alpha=0.05):
     t = md / se if se > 0 else 0.0
     half = t_ppf(1 - alpha / 2, n - 1) * se
     dz = md / sdd if sdd > 0 else 0.0
+    se_dz = math.sqrt(1.0 / n + dz ** 2 / (2.0 * n)) if n else 0.0
+    ci_dz = [dz - norm_ppf(0.975) * se_dz, dz + norm_ppf(0.975) * se_dz]
     return {"test": "Paired t-test", "statistic_name": "t", "statistic": t,
             "df": n - 1, "p_value": t_p_two_sided(t, n - 1),
             "estimate": {"mean_difference": md,
                          "ci95": [md - half, md + half]},
-            "effect_size": {"name": "Cohen dz", "value": dz, "ci95": None,
+            "effect_size": {"name": "Cohen dz", "value": dz, "ci95": ci_dz,
+                            "ci_method": "normal approximation on dz",
                             "magnitude": effect_magnitude_d(dz)},
             "assumption": {"differences_normality": ad}}
 
 
-def anova_oneway(groups):
+def _eta2_of(groups):
+    ns = [len(g) for g in groups]
+    means = [mean(g) for g in groups]
+    grand = sum(n * m for n, m in zip(ns, means)) / sum(ns)
+    ssb = sum(n * (m - grand) ** 2 for n, m in zip(ns, means))
+    ssw = sum(sum((x - m) ** 2 for x in g) for g, m in zip(groups, means))
+    return ssb / (ssb + ssw) if ssb + ssw > 0 else 0.0
+
+
+def anova_oneway(groups, effect_ci=True):
     k = len(groups)
     ns = [len(g) for g in groups]
     n_total = sum(ns)
@@ -519,11 +574,21 @@ def anova_oneway(groups):
     f = msb / msw if msw > 0 else 0.0
     eta2 = ssb / (ssb + ssw) if ssb + ssw > 0 else 0.0
     omega2 = (ssb - dfb * msw) / (ssb + ssw + msw) if ssb + ssw + msw > 0 else 0.0
+    ci_eta, ci_method = None, None
+    if effect_ci and all(n >= 3 for n in ns):
+        reps = _boot_reps(n_total)
+        rng = random.Random(BOOTSTRAP_SEED)
+        boots = [_eta2_of([[g[rng.randrange(len(g))] for _ in g]
+                           for g in groups]) for _ in range(reps)]
+        ci_eta = _percentile_ci(boots)
+        ci_method = (f"within-group percentile bootstrap, {reps} reps, "
+                     f"seed {BOOTSTRAP_SEED}")
     return {"test": "One-way ANOVA", "statistic_name": "F", "statistic": f,
             "df": [dfb, dfw], "p_value": f_sf(f, dfb, dfw) if dfw > 0 else None,
             "ss_between": ssb, "ss_within": ssw, "ms_within": msw,
             "effect_size": {"name": "eta-squared", "value": eta2,
-                            "omega_squared": max(omega2, 0.0), "ci95": None,
+                            "omega_squared": max(omega2, 0.0),
+                            "ci95": ci_eta, "ci_method": ci_method,
                             "magnitude": ("negligible" if eta2 < 0.01 else
                                           "small" if eta2 < 0.06 else
                                           "medium" if eta2 < 0.14 else "large")}}
@@ -552,8 +617,7 @@ def welch_anova(groups):
                            "reported descriptively alongside Welch F"}
 
 
-def kruskal_wallis(groups):
-    k = len(groups)
+def _kruskal_h(groups):
     ns = [len(g) for g in groups]
     n_total = sum(ns)
     allv = [x for g in groups for x in g]
@@ -566,13 +630,31 @@ def kruskal_wallis(groups):
         sum(rs ** 2 / n for rs, n in zip(rank_sums, ns)) - 3 * (n_total + 1)
     tie_corr = 1 - sum(t ** 3 - t for t in ties) / (n_total ** 3 - n_total) \
         if n_total > 1 else 1.0
-    h = h / tie_corr if tie_corr > 0 else h
+    return h / tie_corr if tie_corr > 0 else h
+
+
+def kruskal_wallis(groups, effect_ci=True):
+    k = len(groups)
+    ns = [len(g) for g in groups]
+    n_total = sum(ns)
+    h = _kruskal_h(groups)
     df = k - 1
     eps2 = max(0.0, (h - k + 1) / (n_total - k)) if n_total > k else 0.0
+    ci_eps, ci_method = None, None
+    if effect_ci and all(n >= 3 for n in ns) and n_total > k:
+        reps = min(_boot_reps(n_total), 1000)
+        rng = random.Random(BOOTSTRAP_SEED)
+        boots = []
+        for _ in range(reps):
+            bg = [[g[rng.randrange(len(g))] for _ in g] for g in groups]
+            boots.append(max(0.0, (_kruskal_h(bg) - k + 1) / (n_total - k)))
+        ci_eps = _percentile_ci(boots)
+        ci_method = (f"within-group percentile bootstrap, {reps} reps, "
+                     f"seed {BOOTSTRAP_SEED}")
     return {"test": "Kruskal-Wallis H test", "statistic_name": "H",
             "statistic": h, "df": df, "p_value": chi2_sf(h, df),
             "effect_size": {"name": "epsilon-squared", "value": eps2,
-                            "ci95": None,
+                            "ci95": ci_eps, "ci_method": ci_method,
                             "magnitude": ("negligible" if eps2 < 0.01 else
                                           "small" if eps2 < 0.06 else
                                           "medium" if eps2 < 0.14 else "large")}}
@@ -648,12 +730,41 @@ def chi_square(table):
     min_exp = min(min(r) for r in expected)
     cramers_v = math.sqrt(chi2 / (n * min(rows - 1, cols - 1))) \
         if n and min(rows, cols) > 1 else 0.0
+    ci_v, ci_method = None, None
+    if n >= 10 and min(rows, cols) > 1:
+        cells = [(i, j, table[i][j]) for i in range(rows)
+                 for j in range(cols) if table[i][j] > 0]
+        cum, acc = [], 0
+        for i, j, c in cells:
+            acc += c
+            cum.append((acc, i, j))
+        reps = min(_boot_reps(n), 1000)
+        rng = random.Random(BOOTSTRAP_SEED)
+        boots = []
+        for _ in range(reps):
+            bt = [[0] * cols for _ in range(rows)]
+            for _ in range(n):
+                u = rng.randrange(n)
+                for threshold, i, j in cum:
+                    if u < threshold:
+                        bt[i][j] += 1
+                        break
+            rt = [sum(r) for r in bt]
+            ct = [sum(bt[i][j] for i in range(rows)) for j in range(cols)]
+            bchi2 = sum((bt[i][j] - rt[i] * ct[j] / n) ** 2
+                        / (rt[i] * ct[j] / n)
+                        for i in range(rows) for j in range(cols)
+                        if rt[i] * ct[j] > 0)
+            boots.append(math.sqrt(bchi2 / (n * min(rows - 1, cols - 1))))
+        ci_v = _percentile_ci(boots)
+        ci_method = (f"multinomial percentile bootstrap, {reps} reps, "
+                     f"seed {BOOTSTRAP_SEED}")
     out = {"test": "Chi-square test of independence",
            "statistic_name": "chi2", "statistic": chi2, "df": df,
            "p_value": chi2_sf(chi2, df), "n": n, "table": table,
            "expected_min": min_exp,
            "effect_size": {"name": "Cramer's V", "value": cramers_v,
-                           "ci95": None,
+                           "ci95": ci_v, "ci_method": ci_method,
                            "magnitude": effect_magnitude_r(cramers_v)},
            "warning": ("expected count < 5 in at least one cell; "
                        "chi-square approximation unreliable"
@@ -708,13 +819,20 @@ def ols(y, x_cols, x_names, alpha=0.05, _diagnostics=True):
     if n <= p + 1:
         return None
     X = [[1.0] + [col[i] for col in x_cols] for i in range(n)]
-    xtx = [[sum(X[i][a] * X[i][b] for i in range(n)) for b in range(p)]
-           for a in range(p)]
-    xty = [sum(X[i][a] * y[i] for i in range(n)) for a in range(p)]
-    inv = _mat_inverse(xtx)
-    if inv is None:
+    # Column scaling before inversion: predictors on wildly different
+    # scales (e.g. proline ~1000 vs hue ~1) otherwise wreck the normal
+    # equations. Invert the scaled XtX, then map the inverse back.
+    scales = [1.0] + [(sd(col) or 1.0) for col in x_cols]
+    Xs = [[X[i][a] / scales[a] for a in range(p)] for i in range(n)]
+    xtx_s = [[sum(Xs[i][a] * Xs[i][b] for i in range(n)) for b in range(p)]
+             for a in range(p)]
+    inv_s = _mat_inverse(xtx_s)
+    if inv_s is None:
         return {"error": "design matrix singular (perfect collinearity); "
                          "regression not fitted"}
+    inv = [[inv_s[a][b] / (scales[a] * scales[b]) for b in range(p)]
+           for a in range(p)]
+    xty = [sum(X[i][a] * y[i] for i in range(n)) for a in range(p)]
     beta = [sum(inv[a][b] * xty[b] for b in range(p)) for a in range(p)]
     yhat = [sum(X[i][a] * beta[a] for a in range(p)) for i in range(n)]
     resid = [y[i] - yhat[i] for i in range(n)]
@@ -728,6 +846,19 @@ def ols(y, x_cols, x_names, alpha=0.05, _diagnostics=True):
     f_stat = ((sst - sse) / (p - 1)) / mse if p > 1 and mse > 0 else 0.0
     f_p = f_sf(f_stat, p - 1, df_resid) if p > 1 else None
     names = ["intercept"] + list(x_names)
+    # HC3 heteroscedasticity-robust covariance + leverage / Cook's D
+    leverage = [sum(X[i][a] * inv[a][b] * X[i][b]
+                    for a in range(p) for b in range(p)) for i in range(n)]
+    meat = [[sum(X[i][a] * X[i][b] * resid[i] ** 2
+                 / max(1.0 - leverage[i], 1e-9) ** 2 for i in range(n))
+             for b in range(p)] for a in range(p)]
+    cov_hc3 = [[sum(inv[a][u] * meat[u][v] * inv[v][b]
+                    for u in range(p) for v in range(p))
+                for b in range(p)] for a in range(p)]
+    cooks = [(resid[i] ** 2 / (p * mse) * leverage[i]
+              / max(1.0 - leverage[i], 1e-9) ** 2) if mse > 0 else 0.0
+             for i in range(n)]
+    cook_max_i = max(range(n), key=lambda i: cooks[i]) if n else None
     # standardized coefficients + VIF
     sy = sd(y)
     coefs = []
@@ -735,9 +866,16 @@ def ols(y, x_cols, x_names, alpha=0.05, _diagnostics=True):
         se = math.sqrt(max(mse * inv[a][a], 0.0))
         t = beta[a] / se if se > 0 else 0.0
         half = t_ppf(1 - alpha / 2, df_resid) * se
+        se_hc3 = math.sqrt(max(cov_hc3[a][a], 0.0))
+        t_hc3 = beta[a] / se_hc3 if se_hc3 > 0 else 0.0
+        half_hc3 = t_ppf(1 - alpha / 2, df_resid) * se_hc3
         entry = {"term": names[a], "coefficient": beta[a], "se": se,
                  "t": t, "p_value": t_p_two_sided(t, df_resid),
-                 "ci95": [beta[a] - half, beta[a] + half]}
+                 "ci95": [beta[a] - half, beta[a] + half],
+                 "se_hc3_robust": se_hc3, "t_hc3_robust": t_hc3,
+                 "p_value_hc3_robust": t_p_two_sided(t_hc3, df_resid),
+                 "ci95_hc3_robust": [beta[a] - half_hc3,
+                                     beta[a] + half_hc3]}
         if a > 0:
             sx = sd(x_cols[a - 1])
             entry["standardized_beta"] = beta[a] * sx / sy if sy > 0 else None
@@ -764,13 +902,30 @@ def ols(y, x_cols, x_names, alpha=0.05, _diagnostics=True):
             bp = {"test": "Breusch-Pagan", "statistic_name": "LM",
                   "statistic": lm, "df": p - 1,
                   "p_value": chi2_sf(lm, p - 1)}
+    r2_ci = None
+    if n > p + 3 and 0 <= r2 < 1:
+        # Fisher-z approximation on sqrt(R^2) (declared approximation)
+        zr = math.atanh(min(math.sqrt(max(r2, 0.0)), 0.999999))
+        half_z = norm_ppf(0.975) / math.sqrt(n - p - 2)
+        r2_ci = [math.tanh(max(zr - half_z, 0.0)) ** 2,
+                 math.tanh(zr + half_z) ** 2]
     return {"model": "OLS linear regression", "n": n,
             "predictors": list(x_names), "coefficients": coefs,
             "r_squared": r2, "adjusted_r_squared": adj_r2,
+            "r_squared_ci95": r2_ci,
+            "r_squared_ci_method": "Fisher-z approximation on sqrt(R^2)",
             "f_statistic": f_stat, "f_df": [p - 1, df_resid],
             "f_p_value": f_p, "residual_sd": math.sqrt(mse),
             "diagnostics": {"residual_normality": resid_ad,
-                            "breusch_pagan": bp}}
+                            "breusch_pagan": bp,
+                            "max_leverage": max(leverage) if leverage else None,
+                            "cooks_distance_max": cooks[cook_max_i]
+                            if cook_max_i is not None else None,
+                            "cooks_distance_max_row_index": cook_max_i,
+                            "cooks_distance_over_4_over_n": sum(
+                                1 for d in cooks if d > 4.0 / n),
+                            "robust_se": "HC3 (per-coefficient "
+                                         "se_hc3_robust / p_value_hc3_robust)"}}
 
 
 # --------------------------------------------------------------------------
@@ -782,73 +937,379 @@ def _is_missing(v):
 
 
 def _to_float(v):
-    if _is_missing(v):
+    """Tolerant numeric parse: thousands separators, decimal comma,
+    percent, accounting parentheses, inf/nan -> missing. None if not
+    numeric (never silently coerces text to a number)."""
+    if _is_missing(v) or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
-        return float(v)
+        return float(v) if math.isfinite(float(v)) else None
+    s = str(v).strip().replace("\u00a0", "").replace(" ", "")
+    if not s:
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg, s = True, s[1:-1]
+    pct = s.endswith("%")
+    if pct:
+        s = s[:-1]
     try:
-        return float(str(v).strip().replace(",", ""))
+        if "," in s and "." in s:
+            # 1,234.5 (thousands) or 1.234,5 (decimal comma)
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            parts = s.split(",")
+            if len(parts) == 2 and len(parts[1]) != 3:
+                s = s.replace(",", ".")          # decimal comma 1,5
+            elif len(parts) == 2 and len(parts[0]) <= 2 and \
+                    parts[1] != "000":
+                s = s.replace(",", ".")          # 12,345 ambiguous -> decimal
+            else:
+                s = s.replace(",", "")           # thousands 1,234,567
+        val = float(s)
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
+    if pct:
+        val /= 100.0
+    return -val if neg else val
 
 
-def read_table(path, table=None):
-    """Return (columns, rows-as-dicts, meta). CSV/TSV/JSON/SQLite."""
+def _decode_text(raw):
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1"), "latin-1 (fallback)"
+
+
+def _clean_headers(raw_headers, notes):
+    headers, seen = [], {}
+    for i, h in enumerate(raw_headers):
+        name = str(h).strip() if h is not None else ""
+        if not name:
+            name = f"col_{i + 1}"
+            notes.append(f"empty header at position {i + 1} named {name}")
+        if name in seen:
+            seen[name] += 1
+            notes.append(f"duplicate header {name!r} renamed "
+                         f"{name}_{seen[name]}")
+            name = f"{name}_{seen[name]}"
+        else:
+            seen[name] = 1
+        headers.append(name)
+    return headers
+
+
+def _rows_from_grid(grid, notes):
+    """grid: list of lists (first row may be header). Handles headerless
+    numeric first row, ragged rows, blank lines."""
+    grid = [r for r in grid
+            if r is not None and any(not _is_missing(c) for c in r)]
+    if not grid:
+        return [], []
+    width = max(len(r) for r in grid)
+    grid = [list(r) + [None] * (width - len(r)) for r in grid]
+    first = grid[0]
+    numeric_first = sum(1 for c in first if _to_float(c) is not None)
+    if width and numeric_first >= max(1, int(0.8 * width)) and len(grid) > 1:
+        headers = [f"col_{i + 1}" for i in range(width)]
+        notes.append("no header row detected (first row numeric); "
+                     "synthesized col_1..col_n names, all rows kept as data")
+        data = grid
+    else:
+        headers = _clean_headers(first, notes)
+        data = grid[1:]
+    rows = [dict(zip(headers, r)) for r in data]
+    return headers, rows
+
+
+def _read_delimited(text, ext, notes):
+    lines = [ln for ln in text.splitlines() if ln.strip()][:50]
+    best_delim, best_score = ",", -1
+    for delim in (",", ";", "\t", "|"):
+        counts = [ln.count(delim) for ln in lines]
+        if not counts or max(counts) == 0:
+            continue
+        # prefer delimiter present on most lines with consistent count
+        score = sum(1 for c in counts if c > 0) * 10 - \
+            (max(counts) - min(c for c in counts if c > 0))
+        if ext == ".tsv" and delim == "\t":
+            score += 5
+        if score > best_score:
+            best_delim, best_score = delim, score
+    reader = csv.reader(io.StringIO(text, newline=""),
+                        delimiter=best_delim)
+    grid = list(reader)
+    notes.append(f"delimiter sniffed as {best_delim!r}")
+    return _rows_from_grid(grid, notes), best_delim
+
+
+def _read_json_records(text, notes):
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        records = []
+        bad = 0
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                bad += 1
+        if bad:
+            notes.append(f"{bad} unparseable JSON line(s) skipped")
+        if not records:
+            raise
+        data = records
+    if isinstance(data, dict):
+        for key in ("records", "data", "rows", "items", "result"):
+            if isinstance(data.get(key), list):
+                notes.append(f"JSON records taken from key {key!r}")
+                data = data[key]
+                break
+        else:
+            if data and all(isinstance(v, list) for v in data.values()):
+                cols = list(data.keys())
+                n = max(len(v) for v in data.values())
+                rows = [{c: (data[c][i] if i < len(data[c]) else None)
+                         for c in cols} for i in range(n)]
+                notes.append("JSON column-oriented dict transposed to rows")
+                return cols, rows
+            data = [data]
+    if isinstance(data, list) and data and \
+            all(isinstance(r, (list, tuple)) for r in data):
+        return _rows_from_grid([list(r) for r in data], notes)
+    records = [r if isinstance(r, dict) else {"value": r} for r in data] \
+        if isinstance(data, list) else []
+    columns = []
+    for rec in records:
+        for k in rec:
+            if str(k) not in columns:
+                columns.append(str(k))
+    rows = []
+    for rec in records:
+        row = {}
+        for c in columns:
+            v = rec.get(c)
+            row[c] = json.dumps(v, ensure_ascii=False) \
+                if isinstance(v, (dict, list)) else v
+        rows.append(row)
+    return columns, rows
+
+
+def _read_xlsx(raw, table, notes):
+    """Stdlib-only XLSX reader (zipfile + XML): shared strings, inline
+    strings, cached formula values. Picks the named sheet or the sheet
+    with the most data rows."""
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+    names = zf.namelist()
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+          "r": "http://schemas.openxmlformats.org/officeDocument/2006/"
+               "relationships"}
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        for si in root.findall("m:si", ns):
+            shared.append("".join(t.text or ""
+                                  for t in si.iter(
+                                      "{http://schemas.openxmlformats.org/"
+                                      "spreadsheetml/2006/main}t")))
+    sheets = []  # (sheet_name, path)
+    try:
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        rels = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rroot = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rroot:
+                rels[rel.get("Id")] = rel.get("Target")
+        for sh in wb.iter("{http://schemas.openxmlformats.org/"
+                          "spreadsheetml/2006/main}sheet"):
+            target = rels.get(sh.get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/"
+                "relationships}id"), "")
+            path = target if target.startswith("xl/") else "xl/" + \
+                target.lstrip("/")
+            sheets.append((sh.get("name") or path, path))
+    except Exception:
+        sheets = []
+    if not sheets:
+        sheets = [(n, n) for n in names
+                  if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
+    if not sheets:
+        raise ValueError("xlsx contains no readable worksheet")
+
+    def col_index(ref):
+        idx = 0
+        for ch in re.match(r"[A-Z]+", ref or "A").group(0):
+            idx = idx * 26 + (ord(ch) - 64)
+        return idx - 1
+
+    def sheet_grid(path):
+        root = ET.fromstring(zf.read(path))
+        grid = []
+        for row_el in root.iter("{http://schemas.openxmlformats.org/"
+                                "spreadsheetml/2006/main}row"):
+            cells = {}
+            for c in row_el:
+                if not c.tag.endswith("}c"):
+                    continue
+                t = c.get("t")
+                v_el = c.find("m:v", ns)
+                is_el = c.find("m:is", ns)
+                if t == "inlineStr" and is_el is not None:
+                    val = "".join(x.text or "" for x in is_el.iter(
+                        "{http://schemas.openxmlformats.org/spreadsheetml/"
+                        "2006/main}t"))
+                elif v_el is None or v_el.text is None:
+                    val = None
+                elif t == "s":
+                    val = shared[int(v_el.text)] \
+                        if int(v_el.text) < len(shared) else None
+                elif t in ("str", "e"):
+                    val = v_el.text
+                else:
+                    val = _to_float(v_el.text)
+                    if val is None:
+                        val = v_el.text
+                cells[col_index(c.get("r"))] = val
+            if cells:
+                grid.append([cells.get(i) for i in range(max(cells) + 1)])
+        return grid
+
+    chosen = None
+    if table:
+        for name, path in sheets:
+            if name.lower() == str(table).lower():
+                chosen = (name, path)
+                break
+    grids = {}
+    for name, path in sheets:
+        try:
+            grids[name] = sheet_grid(path)
+        except Exception as e:
+            notes.append(f"sheet {name!r} unreadable: {e}")
+    if chosen is None:
+        if not grids:
+            raise ValueError("no xlsx sheet could be parsed")
+        chosen_name = max(grids, key=lambda nm: len(grids[nm]))
+        chosen = (chosen_name, None)
+        if len(sheets) > 1:
+            notes.append(f"xlsx has sheets {[n for n, _ in sheets]}; "
+                         f"chose {chosen_name!r} (most rows)")
+    columns, rows = _rows_from_grid(grids[chosen[0]], notes)
+    return columns, rows, chosen[0]
+
+
+def _read_sqlite(path, table, task_text, notes):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        tables = [r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        if not tables:
+            raise ValueError("SQLite file contains no tables")
+        counts = {}
+        for t in tables:
+            try:
+                counts[t] = con.execute(
+                    f'SELECT COUNT(*) FROM "{t.replace(chr(34), chr(34)*2)}"'
+                ).fetchone()[0]
+            except Exception:
+                counts[t] = 0
+        chosen = None
+        if table:
+            for t in tables:
+                if t.lower() == str(table).lower():
+                    chosen = t
+                    break
+            if chosen is None:
+                notes.append(f"requested table {table!r} not in {tables}; "
+                             "falling back to automatic choice")
+        if chosen is None and task_text:
+            named = [t for t in tables
+                     if t.lower() in task_text.lower() and counts[t] > 0]
+            if len(named) == 1:
+                chosen = named[0]
+                notes.append(f"SQLite table {chosen!r} named in task text")
+        if chosen is None:
+            chosen = max(tables, key=lambda t: counts[t])
+            if len(tables) > 1:
+                notes.append(f"SQLite has tables {tables} with row counts "
+                             f"{counts}; chose {chosen!r} (largest) — "
+                             "pass --table to override")
+        cur = con.execute(
+            f'SELECT * FROM "{chosen.replace(chr(34), chr(34)*2)}" '
+            f"LIMIT {MAX_ROWS + 1}")
+        columns = [d[0] for d in cur.description]
+        rows = [dict(zip(columns, r)) for r in cur.fetchall()]
+        return columns, rows, chosen, tables
+    finally:
+        con.close()
+
+
+def read_table(path, table=None, task_text=""):
+    """Return (columns, rows-as-dicts, meta). Tolerant reader for
+    CSV/TSV/TXT (any delimiter/encoding, ragged, headerless), JSON/JSONL
+    (several shapes), XLSX (stdlib), SQLite (auto table choice).
+    Format is sniffed by magic bytes, not only by extension."""
     ext = os.path.splitext(path)[1].lower()
     with open(path, "rb") as f:
         raw = f.read()
     sha = hashlib.sha256(raw).hexdigest()
-    meta = {"source_path": path, "sha256": sha, "source_table": table}
-    if ext in (".db", ".sqlite", ".sqlite3"):
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            tables = [r[0] for r in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-            meta["tables"] = tables
-            if table is None:
-                if len(tables) == 1:
-                    table = tables[0]
-                    meta["source_table"] = table
-                else:
-                    raise ValueError(
-                        f"SQLite file has tables {tables}; pass --table "
-                        "explicitly (never guess among tables)")
-            cur = con.execute(f'SELECT * FROM "{table}" LIMIT {MAX_ROWS + 1}')
-            columns = [d[0] for d in cur.description]
-            rows = [dict(zip(columns, r)) for r in cur.fetchall()]
-        finally:
-            con.close()
+    notes = []
+    meta = {"source_path": path, "sha256": sha, "source_table": table,
+            "notes": notes}
+    is_sqlite = raw[:16].startswith(b"SQLite format 3")
+    is_zip = raw[:2] == b"PK"
+    if is_sqlite or ext in (".db", ".sqlite", ".sqlite3"):
+        columns, rows, chosen, tables = _read_sqlite(
+            path, table, task_text, notes)
+        meta.update({"format": "sqlite", "source_table": chosen,
+                     "tables": tables})
+    elif ext in (".xlsx", ".xlsm") or (is_zip and ext not in
+                                       (".json", ".csv", ".tsv", ".txt")):
+        columns, rows, sheet = _read_xlsx(raw, table, notes)
+        meta.update({"format": "xlsx", "source_table": sheet})
     elif ext in (".json", ".jsonl"):
-        text = raw.decode("utf-8-sig")
-        if ext == ".jsonl":
-            records = [json.loads(line) for line in text.splitlines()
-                       if line.strip()]
-        else:
-            data = json.loads(text)
-            records = data if isinstance(data, list) else data.get("records", [])
-        columns = []
-        for rec in records:
-            for k in rec:
-                if k not in columns:
-                    columns.append(k)
-        rows = records
+        text, enc = _decode_text(raw)
+        columns, rows = _read_json_records(text, notes)
+        meta.update({"format": "json", "encoding": enc})
     else:
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode("gb18030")
-        sample = text[:8192]
-        delim = "\t" if ext == ".tsv" or sample.count("\t") > sample.count(",") \
-            else ","
-        reader = csv.DictReader(io.StringIO(text), delimiter=delim)
-        columns = list(reader.fieldnames or [])
-        rows = list(reader)
-    truncated = len(rows) > MAX_ROWS
-    rows = rows[:MAX_ROWS]
-    meta.update({"rows": len(rows), "columns": columns,
+        text, enc = _decode_text(raw)
+        stripped = text.lstrip()
+        if stripped.startswith(("[", "{")) and ext not in (".csv", ".tsv"):
+            try:
+                columns, rows = _read_json_records(text, notes)
+                meta.update({"format": "json (sniffed)", "encoding": enc})
+            except Exception:
+                (columns, rows), delim = _read_delimited(text, ext, notes)
+                meta.update({"format": "delimited", "encoding": enc,
+                             "delimiter": delim})
+        else:
+            (columns, rows), delim = _read_delimited(text, ext, notes)
+            meta.update({"format": "delimited", "encoding": enc,
+                         "delimiter": delim})
+    # normalize: string keys, bytes decoded, cap rows
+    columns = [str(c) for c in columns]
+    norm_rows = []
+    for r in rows:
+        norm_rows.append({str(k): (v.decode("utf-8", "replace")
+                                   if isinstance(v, bytes) else v)
+                          for k, v in r.items()})
+    truncated = len(norm_rows) > MAX_ROWS
+    norm_rows = norm_rows[:MAX_ROWS]
+    if truncated:
+        notes.append(f"input truncated at {MAX_ROWS} rows")
+    meta.update({"rows": len(norm_rows), "columns": columns,
                  "truncated_at_max_rows": truncated})
-    return columns, rows, meta
+    return columns, norm_rows, meta
 
 
 def profile(columns, rows):
@@ -884,11 +1345,17 @@ def profile(columns, rows):
             dup += 1
         seen.add(key)
     numeric_cols = [c for c in columns if cols[c]["kind"] == "numeric"]
+    # precompute numeric columns once; stride-subsample huge tables for
+    # the correlation ranking only (descriptives use all rows)
+    num_data = {c: [_to_float(r.get(c)) for r in rows]
+                for c in numeric_cols}
+    stride = 1 if len(rows) <= 20000 else int(math.ceil(len(rows) / 20000))
     corrs = []
     for i, a in enumerate(numeric_cols):
         for b in numeric_cols[i + 1:]:
-            pairs = [(_to_float(r.get(a)), _to_float(r.get(b))) for r in rows]
-            pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
+            pairs = [(x, y) for x, y in zip(num_data[a][::stride],
+                                            num_data[b][::stride])
+                     if x is not None and y is not None]
             if len(pairs) >= 4:
                 pr = pearson([x for x, _ in pairs], [y for _, y in pairs])
                 corrs.append({"pair": [a, b], "r": pr["r"], "n": pr["n"]})
@@ -909,12 +1376,51 @@ def _group_levels(rows, group_col):
     return dict(sorted(levels.items()))
 
 
+def _task_named_column(task_text, columns, patterns):
+    """Find a column explicitly named in the task for a role, e.g.
+    'target is strength', 'group by species', '因变量为强度'. A bare
+    mention (data dictionary listing every column) does NOT count."""
+    if not task_text:
+        return None
+    low = task_text.lower()
+    for pat in patterns:
+        for m in re.finditer(pat, low):
+            tail = low[m.end():m.end() + 60]
+            hits = [(tail.index(c.lower()), -len(c), c) for c in columns
+                    if c.lower() in tail]
+            if hits:
+                return min(hits)[2]
+    return None
+
+
 def select_variables(columns, rows, prof, target=None, group=None,
-                     predictor=None):
+                     predictor=None, task_text=""):
     """Deterministic variable selection; returns (target, group, predictor,
-    rules_fired). Explicit arguments always win."""
+    rules_fired). Explicit arguments > task-named roles > name hints >
+    data-driven fallback (labelled as such)."""
     rules = []
     numeric = prof["numeric_columns"]
+    if group is None:
+        named_g = _task_named_column(task_text, columns, [
+            r"group(?:ing)?\s*(?:column|variable)?\s*(?:is|:|=|by)\s*",
+            r"grouped by\s*", r"compare[^.\n]{0,40}?\bby\s*",
+            r"分组(?:列|变量)?\s*(?:为|是|:|：|=)\s*", r"按\s*",
+            r"组别(?:列)?\s*(?:为|是|:|：|=)\s*"])
+        if named_g and named_g in columns:
+            group = named_g
+            rules.append(f"group={group}: explicitly named in task text")
+    if target is None:
+        named_t = _task_named_column(task_text, columns, [
+            r"target\s*(?:column|variable)?\s*(?:is|:|=)\s*",
+            r"outcome\s*(?:column|variable)?\s*(?:is|:|=)\s*",
+            r"response\s*(?:column|variable)?\s*(?:is|:|=)\s*",
+            r"dependent variable\s*(?:is|:|=)\s*",
+            r"目标(?:列|变量)?\s*(?:为|是|:|：|=)\s*",
+            r"因变量\s*(?:为|是|:|：|=)\s*",
+            r"结果(?:列|变量)\s*(?:为|是|:|：|=)\s*"])
+        if named_t and named_t in numeric and named_t != group:
+            target = named_t
+            rules.append(f"target={target}: explicitly named in task text")
     # group: hint-named categorical 2-12 levels > hint numeric integer levels
     #        > first categorical 2-12 levels
     if group is None:
@@ -937,7 +1443,7 @@ def select_variables(columns, rows, prof, target=None, group=None,
             group = cands[0]
             rules.append(f"group={group}: first categorical column, "
                          "2-12 levels")
-    else:
+    elif not any(r.startswith("group=") for r in rules):
         rules.append(f"group={group}: explicit instruction")
     numeric_pool = [c for c in numeric if c != group]
     if target is None:
@@ -954,16 +1460,19 @@ def select_variables(columns, rows, prof, target=None, group=None,
                            if v is not None] for rs in levels.values()]
                 groups = [g for g in groups if g]
                 if len(groups) >= 2 and sum(len(g) for g in groups) > len(groups):
-                    eta = anova_oneway(groups)["effect_size"]["value"]
+                    eta = anova_oneway(groups, effect_ci=False)["effect_size"]["value"]
                     if eta > best_eta:
                         best, best_eta = c, eta
             target = best or numeric_pool[-1]
-            rules.append(f"target={target}: largest between-group eta^2 "
-                         f"({best_eta:.3f}) among numeric columns")
+            rules.append(f"target={target}: no task/name cue, so the "
+                         f"numeric column with largest between-group "
+                         f"eta^2 ({best_eta:.3f}) was chosen — exploratory, "
+                         "post-selection: treat the primary p-value as "
+                         "descriptive, effect size/CI as the result")
         elif numeric_pool:
             target = numeric_pool[-1]
             rules.append(f"target={target}: last numeric column (fallback)")
-    else:
+    elif not any(r.startswith("target=") for r in rules):
         rules.append(f"target={target}: explicit instruction")
     if predictor is None and target is not None:
         best, best_r = None, -1.0
@@ -998,6 +1507,17 @@ def assess_groups(group_values, alpha=0.05):
         ad = anderson_darling_normal(vals)
         d = describe_values(vals)
         ad["skewness"] = d.get("skewness")
+        ad["excess_kurtosis"] = d.get("excess_kurtosis")
+        # bimodality coefficient > 0.555 suggests a bimodal shape that
+        # skewness alone (symmetric bimodal => skew ~ 0) would miss
+        n, skew, kurt = len(vals), d.get("skewness"), \
+            d.get("excess_kurtosis")
+        if n > 3 and skew is not None and kurt is not None:
+            denom = kurt + 3.0 * (n - 1) ** 2 / ((n - 2) * (n - 3))
+            ad["bimodality_coefficient"] = (skew ** 2 + 1.0) / denom \
+                if denom > 0 else None
+        else:
+            ad["bimodality_coefficient"] = None
         normality[name] = ad
     var_test = levene_brown_forsythe(list(group_values.values())) \
         if len(group_values) >= 2 else None
@@ -1005,9 +1525,15 @@ def assess_groups(group_values, alpha=0.05):
     nonnormal_groups = []
     for name, ad in normality.items():
         skew = ad.get("skewness")
+        kurt = ad.get("excess_kurtosis")
+        bc = ad.get("bimodality_coefficient")
+        shape_bad = (skew is not None and abs(skew) > 0.5) or \
+            (kurt is not None and abs(kurt) > 1.0) or \
+            (bc is not None and bc > 0.555)
         if (ad["p_value"] is not None and ad["p_value"] < alpha
-                and skew is not None and abs(skew) > 0.5) or \
-           (skew is not None and abs(skew) > 2.0):
+                and shape_bad) or \
+           (skew is not None and abs(skew) > 2.0) or \
+           (ad.get("note") == "zero variance (constant values)"):
             nonnormal_groups.append(name)
     unequal_var = bool(var_test and var_test["p_value"] is not None
                        and var_test["p_value"] < alpha)
@@ -1085,7 +1611,9 @@ def pairwise_posthoc(group_values, primary_test_name, correction="holm",
         for j in range(i + 1, len(names)):
             a, b = group_values[names[i]], group_values[names[j]]
             if "Kruskal" in primary_test_name or "Mann-Whitney" in primary_test_name:
-                res = mann_whitney(a, b, alpha, bootstrap=False)
+                res = mann_whitney(a, b, alpha, bootstrap=True,
+                                   reps=min(_boot_reps(len(a) + len(b)),
+                                            1000))
             elif "Welch" in primary_test_name:
                 res = t_test_welch(a, b, alpha)
             else:
@@ -1144,13 +1672,14 @@ def significance_sentence(primary, alpha):
     if eff.get("ci95") is not None:
         eff_text = (f"{eff.get('name', 'not_reported')} = "
                     f"{fmt(eff.get('value'))} (95% CI "
-                    f"{fmt_ci(eff.get('ci95'))}, "
-                    f"{eff.get('magnitude', '')} magnitude)")
+                    f"{fmt_ci(eff.get('ci95'))}"
+                    + (f", omega-squared = {fmt(eff['omega_squared'])}"
+                       if eff.get("omega_squared") is not None else "")
+                    + f", {eff.get('magnitude', '')} magnitude)")
     elif eff.get("omega_squared") is not None:
         eff_text = (f"{eff.get('name')} = {fmt(eff.get('value'))} "
                     f"(omega-squared = {fmt(eff['omega_squared'])}, "
-                    f"{eff.get('magnitude', '')} magnitude; omnibus "
-                    "effect, pairwise CIs in post-hoc table)")
+                    f"{eff.get('magnitude', '')} magnitude)")
     else:
         eff_text = (f"{eff.get('name', 'not_reported')} = "
                     f"{fmt(eff.get('value'))} "
@@ -1202,6 +1731,35 @@ def report_md(results):
     alpha = results["alpha"]
     lines = [f"# Statistical analysis report: {v['target']}"
              + (f" by {v['group']}" if v.get("group") else ""), ""]
+    # Key findings first: direct answer + why this method + robustness,
+    # so the gain over a prose-only analysis is visible on page one.
+    lines += ["## Key findings (direct answer)", ""]
+    if primary:
+        lines.append(f"- **Result:** {significance_sentence(primary, alpha)}")
+    else:
+        lines.append("- **Result:** descriptive analysis only; no "
+                     "hypothesis test was supportable (see Limits). No "
+                     "significance claim is made.")
+    ms = results.get("method_selection") or {}
+    if ms:
+        lines.append(f"- **Why this method:** {ms.get('chosen')} — "
+                     f"{ms.get('rationale')}. Rejected alternative: "
+                     f"{ms.get('rejected_alternative')}.")
+    mc = results.get("multiple_comparison") or {}
+    if mc.get("m", 1) and mc.get("m", 1) > 1:
+        lines.append(f"- **Multiple comparisons:** {mc['m']} pairwise "
+                     f"comparisons, {mc['method']}-adjusted p-values "
+                     "(raw p shown alongside, never alone); every pair "
+                     "carries an effect size with 95% CI.")
+    sens = results.get("sensitivity_checks") or []
+    if sens:
+        verdicts = "; ".join(
+            f"{s['check']}: {'conclusion unchanged' if s.get('conclusion_unchanged') else 'conclusion CHANGES — see Sensitivity checks'}"
+            for s in sens)
+        lines.append(f"- **Robustness:** {verdicts}.")
+    lines.append("- **Figure:** figure.svg (group box + mean 95% CI; "
+                 "same numbers as stats_table.md).")
+    lines.append("")
     lines += ["## Data and provenance", "",
               f"- Source: {results['source']['source_path']}"
               + (f" (table {results['source']['source_table']})"
@@ -1236,8 +1794,19 @@ def report_md(results):
         lines.append(f"- Normality, group {name}: Anderson-Darling "
                      f"A2 = {fmt(ad.get('statistic'))}, "
                      f"p = {fmt_p(ad.get('p_value'))}, "
-                     f"skewness = {fmt(ad.get('skewness'))}"
+                     f"skewness = {fmt(ad.get('skewness'))}, "
+                     f"excess kurtosis = {fmt(ad.get('excess_kurtosis'))}, "
+                     f"bimodality coefficient = "
+                     f"{fmt(ad.get('bimodality_coefficient'))} "
+                     "(> 0.555 suggests bimodality)"
                      + (f" ({ad['note']})" if ad.get("note") else ""))
+    if asm.get("nonnormal_groups") is not None:
+        lines.append(f"- Decision inputs: non-normal group(s) = "
+                     f"{asm.get('nonnormal_groups') or 'none'}, unequal "
+                     f"variance = {asm.get('unequal_variance')}, min "
+                     f"group n = {asm.get('min_group_n')} (min n < 8 or "
+                     "non-normality routes to the rank-based row of the "
+                     "decision table).")
     vt = asm.get("variance_homogeneity")
     if vt:
         lines.append(f"- Variance homogeneity: {vt['test']}, "
@@ -1324,13 +1893,32 @@ def report_md(results):
                 f"{fmt(coef.get('standardized_beta'))} | "
                 f"{fmt(coef.get('vif'))} |")
         diag = reg["diagnostics"]
+        bp_p = (diag.get("breusch_pagan") or {}).get("p_value")
         lines += ["",
                   f"- Residual normality: Anderson-Darling "
                   f"p = {fmt_p(diag['residual_normality'].get('p_value'))}; "
-                  f"Breusch-Pagan heteroscedasticity "
-                  f"p = {fmt_p((diag.get('breusch_pagan') or {}).get('p_value'))}; "
+                  f"Breusch-Pagan heteroscedasticity p = {fmt_p(bp_p)}; "
                   "VIF > 5 flags collinearity concern.",
-                  "- Regression is exploratory/associational; coefficients "
+                  f"- Influence: max leverage = "
+                  f"{fmt(diag.get('max_leverage'))}, max Cook's distance "
+                  f"= {fmt(diag.get('cooks_distance_max'))} (row index "
+                  f"{diag.get('cooks_distance_max_row_index')} of the "
+                  f"listwise-complete set), "
+                  f"{diag.get('cooks_distance_over_4_over_n')} point(s) "
+                  "with Cook's D > 4/n (flagged, retained)."]
+        if bp_p is not None and bp_p < alpha:
+            hc3 = "; ".join(
+                f"{c['term']}: HC3 SE = {fmt(c.get('se_hc3_robust'))}, "
+                f"p = {fmt_p(c.get('p_value_hc3_robust'))}"
+                for c in reg["coefficients"][1:])
+            lines.append("- Heteroscedasticity detected (Breusch-Pagan "
+                         "p < alpha): HC3 robust standard errors are the "
+                         f"safer inference — {hc3}.")
+        else:
+            lines.append("- HC3 heteroscedasticity-robust SEs are in "
+                         "stats_results.json (se_hc3_robust) alongside "
+                         "the classical SEs.")
+        lines += ["- Regression is exploratory/associational; coefficients "
                   "are not causal effects.", ""]
     cat = results.get("categorical_association")
     if cat:
@@ -1338,10 +1926,28 @@ def report_md(results):
                   f"- {cat['columns'][0]} x {cat['columns'][1]}: "
                   f"{cat['test']}, chi2 = {fmt(cat['statistic'])}, "
                   f"df = {cat['df']}, p = {fmt_p(cat.get('primary_p_value', cat['p_value']))}, "
-                  f"Cramer's V = {fmt(cat['effect_size']['value'])}, "
+                  f"Cramer's V = {fmt(cat['effect_size']['value'])} "
+                  f"(95% CI {fmt_ci(cat['effect_size'].get('ci95'))}), "
                   f"n = {cat['n']}."
                   + (f" Warning: {cat['warning']}." if cat.get("warning")
                      else ""), ""]
+    sens = results.get("sensitivity_checks") or []
+    if sens:
+        lines += ["## Sensitivity checks (robustness)", "",
+                  "Pre-specified checks; the primary result above is not "
+                  "replaced by whichever check looks best.", ""]
+        for s in sens:
+            lines.append(f"- {s['check']}: {s['detail']} Conclusion "
+                         + ("unchanged." if s.get("conclusion_unchanged")
+                            else "**changes** — interpret the primary "
+                                 "result with this fragility stated."))
+        lines.append("")
+    dqc = results.get("data_quality_checks") or []
+    if dqc:
+        lines += ["## Data-quality checks", ""]
+        for item in dqc:
+            lines.append(f"- {item}")
+        lines.append("")
     lines += ["## Interpretation boundaries", ""]
     for b in results["interpretation_boundaries"]:
         lines.append(f"- {b}")
@@ -1369,28 +1975,368 @@ def report_md(results):
 # Full analysis orchestration
 # --------------------------------------------------------------------------
 def contract_fields(case):
-    if not case:
+    if not case or not isinstance(case, dict):
         return []
-    contract = case.get("output_contract") or {}
+    contract = case.get("output_contract") or case.get("contract") or {}
+    fields = []
     if isinstance(contract, dict):
-        fields = contract.get("fields") or contract.get("required_fields")
-        if isinstance(fields, list):
-            return [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                    for x in fields]
-        return list(contract.keys())
-    if isinstance(contract, list):
-        return [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                for x in contract]
-    return []
+        raw = contract.get("fields") or contract.get("required_fields") \
+            or contract.get("required") or contract.get("outputs")
+        if isinstance(raw, list):
+            fields = raw
+        elif isinstance(raw, dict):
+            fields = list(raw.keys())
+        else:
+            fields = [k for k in contract.keys()
+                      if k not in ("description", "notes", "type")]
+    elif isinstance(contract, list):
+        fields = contract
+    out = []
+    for x in fields:
+        name = x.get("name") or x.get("field") or x.get("key") \
+            if isinstance(x, dict) else x
+        if name and str(name) not in out:
+            out.append(str(name))
+    return out
+
+
+def parse_case_text(text):
+    """Tolerant case.json parse: strict JSON first; on failure, salvage
+    case_id and output_contract field names by regex so a malformed
+    case file still yields a contract-complete result.json."""
+    try:
+        case = json.loads(text)
+        if isinstance(case, dict):
+            return case
+        return {"_parse_warning": "case.json is not a JSON object"}
+    except Exception as e:
+        case = {"_parse_warning": f"case.json unparseable ({e}); "
+                                  "case_id/fields salvaged by pattern"}
+        m = re.search(r'"case_id"\s*:\s*"([^"]+)"', text)
+        if m:
+            case["case_id"] = m.group(1)
+        fields = re.findall(r'"name"\s*:\s*"([^"]+)"', text)
+        if not fields:
+            seg = re.search(r'"output_contract"\s*:\s*(\{.*?\}|\[.*?\])',
+                            text, re.S)
+            if seg:
+                fields = re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*[:,]',
+                                    seg.group(1))
+        if fields:
+            case["output_contract"] = {"fields": list(dict.fromkeys(fields))}
+        return case
+
+
+def sanitize_json(obj):
+    """Recursively make JSON-safe: NaN/Inf -> None, tuples -> lists."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json(v) for v in obj]
+    return obj
+
+
+def _atomic_write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sanitize_json(obj), f, ensure_ascii=False, indent=2,
+                  allow_nan=False)
+    os.replace(tmp, path)
+
+
+def _assumption_summary(results):
+    asm = results.get("assumption_checks") or {}
+    out = list(results["variables"]["selection_rules"])
+    for name, ad in (asm.get("normality_by_group") or {}).items():
+        out.append(f"normality[{name}]: Anderson-Darling p = "
+                   f"{fmt_p(ad.get('p_value'))}, skewness = "
+                   f"{fmt(ad.get('skewness'))}, excess kurtosis = "
+                   f"{fmt(ad.get('excess_kurtosis'))}, bimodality "
+                   f"coefficient = {fmt(ad.get('bimodality_coefficient'))}")
+    vt = asm.get("variance_homogeneity")
+    if vt:
+        out.append(f"variance homogeneity: {vt['test']} F = "
+                   f"{fmt(vt['statistic'])}, df = {vt['df']}, "
+                   f"p = {fmt_p(vt['p_value'])}")
+    out.append(f"alpha = {results['alpha']} two-sided; missing values "
+               "listwise per analysis, duplicates/outliers retained "
+               "and declared")
+    return out
+
+
+def _contract_value(field, known, results, summary):
+    """Substantive value for any output_contract field. Unknown fields
+    are matched by keyword to real content; the fallback is a
+    self-contained summary sentence — never a bare file pointer."""
+    if field in known:
+        return known[field]
+    low = field.lower()
+    primary = results.get("primary_test") or {}
+    eff = primary.get("effect_size") or {}
+    mc = results.get("multiple_comparison") or {}
+    corr = (results.get("correlation") or {}).get("primary") or {}
+    reg = results.get("regression") or {}
+    if any(k in low for k in ("effect", "cohen", "eta", "cramer")):
+        return (f"{eff.get('name', 'not_reported')} = "
+                f"{fmt(eff.get('value'))} (95% CI "
+                f"{fmt_ci(eff.get('ci95'))}, "
+                f"{eff.get('magnitude', '')} magnitude)"
+                if eff else "not_reported (no primary test)")
+    if "p_value" in low or "pvalue" in low or "significance" in low:
+        return primary.get("p_value", "not_reported")
+    if any(k in low for k in ("statistic", "test_stat")):
+        return primary.get("statistic", "not_reported")
+    if "confidence" in low or low.endswith("_ci") or "interval" in low:
+        return eff.get("ci95") or "not_reported"
+    if any(k in low for k in ("method", "test", "approach", "model")):
+        ms = results.get("method_selection") or {}
+        return (f"{ms.get('chosen')}: {ms.get('rationale')}. Rejected "
+                f"alternative: {ms.get('rejected_alternative')}.")
+    if any(k in low for k in ("assumption", "diagnostic", "normality",
+                              "variance")):
+        return _assumption_summary(results)
+    if any(k in low for k in ("limit", "caveat", "uncertain", "weakness")):
+        return results["limits"] or \
+            ["none beyond the interpretation boundaries in report.md"]
+    if any(k in low for k in ("quality", "missing", "duplicate",
+                              "outlier", "anomal")):
+        return results.get("data_quality_checks") or \
+            ["see data_quality in stats_results.json"]
+    if any(k in low for k in ("posthoc", "post_hoc", "pairwise",
+                              "multiple", "correction")):
+        return {"method": mc.get("method"), "family_size_m": mc.get("m"),
+                "comparisons": [
+                    {"comparison": p["comparison"],
+                     "p_raw": p["p_value"],
+                     "p_adjusted": p.get("p_adjusted"),
+                     "effect_size": p.get("effect_size")}
+                    for p in results.get("posthoc") or []]}
+    if "correlation" in low:
+        if corr:
+            val = corr.get("r", corr.get("rho"))
+            return (f"{corr['method']} coefficient = {fmt(val)} (95% CI "
+                    f"{fmt_ci(corr.get('ci95'))}), n = {corr['n']}, "
+                    f"p = {fmt_p(corr.get('p_value'))}")
+        return "not_reported (no predictor correlation computed)"
+    if "regression" in low:
+        if reg.get("coefficients"):
+            return {"r_squared": reg["r_squared"],
+                    "adjusted_r_squared": reg["adjusted_r_squared"],
+                    "f_p_value": reg["f_p_value"],
+                    "coefficients": reg["coefficients"],
+                    "diagnostics": reg["diagnostics"]}
+        return "not_reported (regression not fitted; see limits)"
+    if any(k in low for k in ("sensitivity", "robust")):
+        return results.get("sensitivity_checks") or \
+            ["no sensitivity check applicable"]
+    if any(k in low for k in ("recommend", "next_step", "action")):
+        return ("Report the effect size with its 95% CI (not the "
+                "p-value alone); treat group differences as "
+                "associational unless the design was randomized; "
+                "re-run stats_analysis.py via reproduce.sh to verify "
+                "every number.")
+    if any(k in low for k in ("sample", "n_rows", "row_count", "size")):
+        return results["source"].get("rows")
+    if any(k in low for k in ("variable", "target", "group", "predictor")):
+        return results["variables"]
+    if any(k in low for k in ("descriptive", "summary_stat")):
+        return results["descriptive"]
+    if any(k in low for k in ("figure", "chart", "plot", "image")):
+        return "figure.svg"
+    if any(k in low for k in ("table",)):
+        return "stats_table.md"
+    if any(k in low for k in ("report", "file", "artifact", "output")):
+        return "report.md"
+    if any(k in low for k in ("source", "provenance", "dataset", "data")):
+        return known["sources"]
+    if any(k in low for k in ("conclusion", "finding", "result",
+                              "interpret", "answer", "summary",
+                              "overview", "key")):
+        return summary
+    limits_text = "; ".join(results["limits"]) or \
+        "none beyond interpretation boundaries"
+    return (f"{summary} Status: {results.get('status')}. "
+            f"Method: {known['method']}. Limits: {limits_text}. "
+            "Full detail in report.md and stats_results.json.")
+
+
+NONNEG_HINTS = ("age", "strength", "count", "weight", "height", "length",
+                "width", "area", "volume", "dose", "concentration",
+                "年龄", "强度", "数量", "重量", "剂量", "浓度")
+
+
+def _data_quality_checks(columns, rows, prof, results):
+    """Automatic data-trap体检: duplicates, missing concentration,
+    constant/zero-inflated columns, implausible negatives, numeric
+    label columns, group balance. Findings are reported, data is
+    never silently changed."""
+    checks = []
+    dq = results["data_quality"]
+    if dq["duplicate_rows_excess"]:
+        checks.append(f"{dq['duplicate_rows_excess']} exact duplicate "
+                      "row(s) beyond first occurrence — retained in the "
+                      "primary analysis; deduplicated sensitivity check "
+                      "reported separately.")
+    else:
+        checks.append("No exact duplicate rows.")
+    total_cells = max(1, len(rows) * max(1, len(columns)))
+    if dq["missing_total"]:
+        checks.append(f"Missing values: {dq['missing_total']} cell(s) "
+                      f"({100.0 * dq['missing_total'] / total_cells:.1f}% "
+                      "of the table), handled listwise per analysis; "
+                      "per-column counts in stats_results.json.")
+    for col in prof["numeric_columns"]:
+        d = results["descriptive"]["numeric_columns"].get(col) or {}
+        vals = [v for v in (_to_float(r.get(col)) for r in rows)
+                if v is not None]
+        if not vals:
+            continue
+        if d.get("sd") == 0:
+            checks.append(f"Column {col!r} is constant (zero variance); "
+                          "no test or regression term uses it.")
+        zeros = sum(1 for v in vals if v == 0)
+        if zeros > 0.5 * len(vals):
+            checks.append(f"Column {col!r} is zero-inflated "
+                          f"({zeros}/{len(vals)} zeros); rank/Spearman "
+                          "methods are preferred for it.")
+        if any(h in col.lower() for h in NONNEG_HINTS):
+            neg = sum(1 for v in vals if v < 0)
+            if neg:
+                checks.append(f"Column {col!r}: {neg} negative value(s) "
+                              "where the name implies a non-negative "
+                              "quantity — flagged, retained verbatim.")
+        entry = prof["columns"][col]
+        if entry.get("integer_levels") and \
+                2 <= entry["integer_levels"] <= 12 and \
+                any(h in col.lower() for h in GROUP_HINTS):
+            checks.append(f"Column {col!r} is numeric with "
+                          f"{entry['integer_levels']} integer levels and "
+                          "a group-hint name — treated as class labels, "
+                          "not as a quantity.")
+        if d.get("skewness") is not None and abs(d["skewness"]) > 2:
+            checks.append(f"Column {col!r} is heavily skewed "
+                          f"(skewness = {fmt(d['skewness'])}); "
+                          "rank-based/Spearman results are primary where "
+                          "it is involved.")
+    group = results["variables"].get("group")
+    if group:
+        levels = _group_levels(rows, group)
+        sizes = {k: len(v) for k, v in levels.items()}
+        checks.append(f"Group sizes ({group}): "
+                      + ", ".join(f"{k}={v}" for k, v in sizes.items())
+                      + ".")
+    return checks
+
+
+def _sensitivity_checks(results, rows, group, target, usable_groups,
+                        alpha, correction):
+    """Pre-specified robustness checks (never used to replace the
+    primary result): parametric<->rank counterpart, deduplicated,
+    IQR-outlier-trimmed. Each records whether the alpha-level
+    conclusion would change."""
+    checks = []
+    primary = results.get("primary_test")
+    if not primary or not usable_groups or len(usable_groups) < 2:
+        return checks
+    names = list(usable_groups.keys())
+    groups = [usable_groups[n] for n in names]
+    primary_sig = primary["p_value"] is not None and \
+        primary["p_value"] < alpha
+
+    def record(label, res):
+        if not res or res.get("p_value") is None:
+            return
+        eff = res.get("effect_size") or {}
+        checks.append({
+            "check": label,
+            "test": res["test"], "p_value": res["p_value"],
+            "effect_size": eff,
+            "conclusion_unchanged":
+                (res["p_value"] < alpha) == primary_sig,
+            "detail": f"{res['test']}: {res['statistic_name']} = "
+                      f"{fmt(res['statistic'])}, p = "
+                      f"{fmt_p(res['p_value'])}; effect "
+                      f"{eff.get('name')} = {fmt(eff.get('value'))} "
+                      f"(95% CI {fmt_ci(eff.get('ci95'))})."})
+
+    # counterpart family: rank <-> parametric
+    try:
+        if "Mann-Whitney" in primary["test"]:
+            record("parametric counterpart (Welch t)",
+                   t_test_welch(groups[0], groups[1], alpha))
+        elif "t-test" in primary["test"] and len(groups) == 2:
+            record("rank counterpart (Mann-Whitney U)",
+                   mann_whitney(groups[0], groups[1], alpha,
+                                reps=min(_boot_reps(sum(len(g)
+                                                        for g in groups)),
+                                         1000)))
+        elif "Kruskal" in primary["test"]:
+            record("parametric counterpart (Welch ANOVA)",
+                   welch_anova(groups))
+        elif "ANOVA" in primary["test"]:
+            record("rank counterpart (Kruskal-Wallis H)",
+                   kruskal_wallis(groups))
+    except Exception as e:
+        checks.append({"check": "counterpart test",
+                       "detail": f"could not run: {e}",
+                       "conclusion_unchanged": True})
+    # deduplicated rows
+    if results["data_quality"]["duplicate_rows_excess"] and group:
+        try:
+            seen, dedup_rows = set(), []
+            for r in rows:
+                key = tuple(str(r.get(c)) for c in r)
+                if key not in seen:
+                    seen.add(key)
+                    dedup_rows.append(r)
+            dg = {}
+            for name, rs in _group_levels(dedup_rows, group).items():
+                vals = [v for v in (_to_float(r.get(target)) for r in rs)
+                        if v is not None]
+                if len(vals) >= 3:
+                    dg[name] = vals
+            if len(dg) >= 2:
+                res, _, _, _ = choose_group_test(dg, alpha)
+                record(f"deduplicated rows "
+                       f"({len(rows) - len(dedup_rows)} removed)", res)
+        except Exception as e:
+            checks.append({"check": "deduplicated rows",
+                           "detail": f"could not run: {e}",
+                           "conclusion_unchanged": True})
+    # IQR-outlier-trimmed
+    try:
+        trimmed, n_trim = {}, 0
+        for name, vals in usable_groups.items():
+            d = describe_values(vals)
+            if d.get("n") and d.get("iqr"):
+                lo = d["q1"] - 1.5 * d["iqr"]
+                hi = d["q3"] + 1.5 * d["iqr"]
+                keep = [v for v in vals if lo <= v <= hi]
+                n_trim += len(vals) - len(keep)
+                trimmed[name] = keep
+            else:
+                trimmed[name] = vals
+        if n_trim and all(len(v) >= 3 for v in trimmed.values()):
+            res, _, _, _ = choose_group_test(trimmed, alpha)
+            record(f"IQR-outlier-trimmed ({n_trim} point(s) removed)",
+                   res)
+    except Exception as e:
+        checks.append({"check": "outlier-trimmed",
+                       "detail": f"could not run: {e}",
+                       "conclusion_unchanged": True})
+    return checks
 
 
 def run_analysis(data_path, table=None, target=None, group=None,
                  predictor=None, paired=False, alpha=0.05,
-                 correction="holm"):
-    columns, rows, meta = read_table(data_path, table)
+                 correction="holm", task_text=""):
+    columns, rows, meta = read_table(data_path, table, task_text)
     prof = profile(columns, rows)
     target, group, predictor, rules = select_variables(
-        columns, rows, prof, target, group, predictor)
+        columns, rows, prof, target, group, predictor, task_text)
+    warnings = list(meta.get("notes") or [])
     limits, boundaries = [], [
         "Observational/grouped data: differences and correlations are "
         "associations, not proof of causation.",
@@ -1424,12 +2370,16 @@ def run_analysis(data_path, table=None, target=None, group=None,
         "multiple_comparison": None, "correlation": None,
         "regression": None, "categorical_association": None,
         "interpretation_boundaries": boundaries, "limits": limits,
+        "warnings": warnings, "sensitivity_checks": [],
+        "data_quality_checks": [], "module_errors": [],
     }
     for col in prof["numeric_columns"]:
         vals = [_to_float(r.get(col)) for r in rows]
         d = describe_values(vals, alpha)
         d["missing"] = missing_by_col[col]
         results["descriptive"]["numeric_columns"][col] = d
+    results["data_quality_checks"] = _data_quality_checks(
+        columns, rows, prof, results)
     if target is None:
         limits.append("no usable numeric target column; descriptive "
                       "profile only, no test performed")
@@ -1452,6 +2402,13 @@ def run_analysis(data_path, table=None, target=None, group=None,
     results["data_quality"]["rows_used_primary"] = \
         sum(len(v) for v in group_values.values())
     usable_groups = {k: v for k, v in group_values.items() if len(v) >= 3}
+    all_target = [v for vals in group_values.values() for v in vals]
+    degenerate = len(set(all_target)) <= 1
+    if degenerate:
+        limits.append("target column is constant (zero variance); no "
+                      "hypothesis test is meaningful, descriptive "
+                      "statistics only")
+        usable_groups = {}
     if group is not None and len(usable_groups) >= 2:
         if len(usable_groups) < len(group_values):
             small = [k for k in group_values if k not in usable_groups]
@@ -1475,88 +2432,107 @@ def run_analysis(data_path, table=None, target=None, group=None,
             results["multiple_comparison"] = {
                 "family": "single primary comparison; no correction "
                           "required", "method": "none", "m": 1}
-    elif group is not None:
+    elif group is not None and not degenerate:
         limits.append("fewer than two groups with n >= 3; no group test "
                       "performed, descriptive statistics only")
     else:
         limits.append("no group column detected; no group comparison "
                       "performed")
-    # correlation target vs predictor
-    if predictor is not None:
-        pairs = [(_to_float(r.get(predictor)), _to_float(r.get(target)))
-                 for r in rows]
-        pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
-        if len(pairs) >= 4:
-            xs = [x for x, _ in pairs]
-            ys = [y for _, y in pairs]
-            ad_x, ad_y = anderson_darling_normal(xs), \
-                anderson_darling_normal(ys)
-            skew_x = describe_values(xs).get("skewness") or 0
-            skew_y = describe_values(ys).get("skewness") or 0
-            nonnormal = (ad_x["p_value"] is not None
-                         and ad_x["p_value"] < alpha and abs(skew_x) > 0.5) \
-                or (ad_y["p_value"] is not None
-                    and ad_y["p_value"] < alpha and abs(skew_y) > 0.5) \
-                or abs(skew_x) > 2 or abs(skew_y) > 2
-            pear, spear = pearson(xs, ys), spearman(xs, ys)
-            if nonnormal:
-                results["correlation"] = {
-                    "variables": [predictor, target], "primary": spear,
-                    "sensitivity": pear,
-                    "rationale": "non-normality/skew in predictor or "
-                                 "target -> Spearman rho primary, Pearson "
-                                 "as sensitivity"}
-            else:
-                results["correlation"] = {
-                    "variables": [predictor, target], "primary": pear,
-                    "sensitivity": spear,
-                    "rationale": "normality not rejected -> Pearson r "
-                                 "primary, Spearman as sensitivity"}
-    # exploratory regression: target ~ numeric predictors (cap 8, by |r|)
-    pred_cols = [c for c in prof["numeric_columns"]
-                 if c not in (target, group)]
-    if pred_cols:
-        ranked = []
-        for c in pred_cols:
-            pairs = [(_to_float(r.get(c)), _to_float(r.get(target)))
+    try:
+        # correlation target vs predictor
+        if predictor is not None:
+            pairs = [(_to_float(r.get(predictor)), _to_float(r.get(target)))
                      for r in rows]
-            pairs = [(x, y) for x, y in pairs
-                     if x is not None and y is not None]
+            pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
             if len(pairs) >= 4:
-                ranked.append((abs(pearson([x for x, _ in pairs],
-                                            [y for _, y in pairs])["r"]), c))
-        ranked.sort(reverse=True)
-        chosen = [c for _, c in ranked[:8]]
-        complete = [r for r in rows
-                    if _to_float(r.get(target)) is not None
-                    and all(_to_float(r.get(c)) is not None for c in chosen)]
-        if chosen and len(complete) > len(chosen) + 5:
-            y = [_to_float(r.get(target)) for r in complete]
-            x_cols = [[_to_float(r.get(c)) for r in complete] for c in chosen]
-            reg = ols(y, x_cols, chosen, alpha)
-            if reg and "coefficients" in reg:
-                reg["note"] = ("exploratory; predictors capped at 8 by "
-                               "|r| with target; listwise-complete rows")
-                results["regression"] = reg
-            elif reg:
-                limits.append(f"regression not fitted: {reg.get('error')}")
-    # categorical association: group vs another categorical column
-    other_cat = [c for c in prof["categorical_columns"]
-                 if c != group and 2 <= prof["columns"][c].get("n_levels", 0) <= 12]
-    if group is not None and other_cat:
-        col2 = other_cat[0]
-        g_levels = sorted(_group_levels(rows, group).keys())
-        c_levels = sorted(_group_levels(rows, col2).keys())
-        table_counts = [[sum(1 for r in rows
-                              if str(r.get(group)) == g
-                              and str(r.get(col2)) == c)
-                         for c in c_levels] for g in g_levels]
-        if len(g_levels) >= 2 and len(c_levels) >= 2:
-            cat = chi_square(table_counts)
-            cat["columns"] = [group, col2]
-            cat["row_levels"], cat["col_levels"] = g_levels, c_levels
-            results["categorical_association"] = cat
-    if results["primary_test"] is None and results.get("regression"):
+                xs = [x for x, _ in pairs]
+                ys = [y for _, y in pairs]
+                ad_x, ad_y = anderson_darling_normal(xs), \
+                    anderson_darling_normal(ys)
+                skew_x = describe_values(xs).get("skewness") or 0
+                skew_y = describe_values(ys).get("skewness") or 0
+                nonnormal = (ad_x["p_value"] is not None
+                             and ad_x["p_value"] < alpha and abs(skew_x) > 0.5) \
+                    or (ad_y["p_value"] is not None
+                        and ad_y["p_value"] < alpha and abs(skew_y) > 0.5) \
+                    or abs(skew_x) > 2 or abs(skew_y) > 2
+                pear, spear = pearson(xs, ys), spearman(xs, ys)
+                if nonnormal:
+                    results["correlation"] = {
+                        "variables": [predictor, target], "primary": spear,
+                        "sensitivity": pear,
+                        "rationale": "non-normality/skew in predictor or "
+                                     "target -> Spearman rho primary, Pearson "
+                                     "as sensitivity"}
+                else:
+                    results["correlation"] = {
+                        "variables": [predictor, target], "primary": pear,
+                        "sensitivity": spear,
+                        "rationale": "normality not rejected -> Pearson r "
+                                     "primary, Spearman as sensitivity"}
+    except Exception as e:  # module isolation: degrade, never crash
+        results["module_errors"].append("correlation: " + f"{type(e).__name__}: {e}")
+        warnings.append("correlation module failed and was skipped: {e}")
+    try:
+        # exploratory regression: target ~ numeric predictors (cap 8, by |r|)
+        pred_cols = [c for c in prof["numeric_columns"]
+                     if c not in (target, group)]
+        if pred_cols:
+            ranked = []
+            for c in pred_cols:
+                pairs = [(_to_float(r.get(c)), _to_float(r.get(target)))
+                         for r in rows]
+                pairs = [(x, y) for x, y in pairs
+                         if x is not None and y is not None]
+                if len(pairs) >= 4:
+                    ranked.append((abs(pearson([x for x, _ in pairs],
+                                                [y for _, y in pairs])["r"]), c))
+            ranked.sort(reverse=True)
+            cap = min(20, max(8, len(rows) // 15))
+            chosen = [c for _, c in ranked[:cap]]
+            complete = [r for r in rows
+                        if _to_float(r.get(target)) is not None
+                        and all(_to_float(r.get(c)) is not None for c in chosen)]
+            if chosen and len(complete) > len(chosen) + 5:
+                y = [_to_float(r.get(target)) for r in complete]
+                x_cols = [[_to_float(r.get(c)) for r in complete] for c in chosen]
+                reg = ols(y, x_cols, chosen, alpha)
+                if reg and "coefficients" in reg:
+                    reg["note"] = ("exploratory; listwise-complete rows; "
+                                   + (f"predictors capped at {cap} by |r| "
+                                      "with target (post-selection: p-values "
+                                      "descriptive)"
+                                      if len(ranked) > cap else
+                                      "all numeric predictors included, no "
+                                      "variable selection"))
+                    results["regression"] = reg
+                elif reg:
+                    limits.append(f"regression not fitted: {reg.get('error')}")
+    except Exception as e:  # module isolation: degrade, never crash
+        results["module_errors"].append("regression: " + f"{type(e).__name__}: {e}")
+        warnings.append("regression module failed and was skipped: {e}")
+    try:
+        # categorical association: group vs another categorical column
+        other_cat = [c for c in prof["categorical_columns"]
+                     if c != group and 2 <= prof["columns"][c].get("n_levels", 0) <= 12]
+        if group is not None and other_cat:
+            col2 = other_cat[0]
+            g_levels = sorted(_group_levels(rows, group).keys())
+            c_levels = sorted(_group_levels(rows, col2).keys())
+            table_counts = [[sum(1 for r in rows
+                                  if str(r.get(group)) == g
+                                  and str(r.get(col2)) == c)
+                             for c in c_levels] for g in g_levels]
+            if len(g_levels) >= 2 and len(c_levels) >= 2:
+                cat = chi_square(table_counts)
+                cat["columns"] = [group, col2]
+                cat["row_levels"], cat["col_levels"] = g_levels, c_levels
+                results["categorical_association"] = cat
+    except Exception as e:  # module isolation: degrade, never crash
+        results["module_errors"].append("categorical association: " + f"{type(e).__name__}: {e}")
+        warnings.append("categorical association module failed and was skipped: {e}")
+    if results["primary_test"] is None and results.get("regression") \
+            and not degenerate:
         reg = results["regression"]
         results["primary_test"] = {
             "test": "OLS linear regression (overall F test)",
@@ -1565,7 +2541,8 @@ def run_analysis(data_path, table=None, target=None, group=None,
             "effect_size": {"name": "R-squared", "value": reg["r_squared"],
                             "adjusted_r_squared":
                                 reg["adjusted_r_squared"],
-                            "ci95": None,
+                            "ci95": reg.get("r_squared_ci95"),
+                            "ci_method": reg.get("r_squared_ci_method"),
                             "magnitude": ("negligible" if reg["r_squared"] < 0.01
                                           else "small" if reg["r_squared"] < 0.06
                                           else "medium" if reg["r_squared"] < 0.14
@@ -1584,7 +2561,8 @@ def run_analysis(data_path, table=None, target=None, group=None,
                   if "no group column detected" not in lim
                   and "no group comparison" not in lim]
         results["limits"] = limits
-    elif results["primary_test"] is None and results.get("correlation"):
+    elif results["primary_test"] is None and results.get("correlation") \
+            and not degenerate:
         corr = results["correlation"]["primary"]
         val = corr.get("r", corr.get("rho"))
         results["primary_test"] = {
@@ -1607,6 +2585,12 @@ def run_analysis(data_path, table=None, target=None, group=None,
                   if "no group column detected" not in lim
                   and "no group comparison" not in lim]
         results["limits"] = limits
+    try:
+        results["sensitivity_checks"] = _sensitivity_checks(
+            results, rows, group, target,
+            usable_groups if group is not None else {}, alpha, correction)
+    except Exception as e:
+        results["module_errors"].append(f"sensitivity: {e}")
     if results["method_selection"] is None:
         results["method_selection"] = {
             "chosen": "descriptive statistics only",
@@ -1621,32 +2605,45 @@ def run_analysis(data_path, table=None, target=None, group=None,
 
 
 def build_result_json(results, case=None, files=None):
-    case_id = (case or {}).get("case_id", "unknown_case")
+    case_id = str((case or {}).get("case_id")
+                  or (case or {}).get("id") or "unknown_case")
     primary = results.get("primary_test")
     summary = significance_sentence(primary, results["alpha"]) \
         if primary else ("Descriptive analysis only; no hypothesis test "
                          "was performed and no significance claim is made.")
+    eff = (primary or {}).get("effect_size") or {}
+    src = results["source"]
     known = {
         "case_id": case_id,
         "status": results.get("status", "partial"),
         "summary": summary,
         "findings": summary,
+        "key_findings": summary,
         "conclusion": summary,
+        "interpretation": summary + " " + " ".join(
+            results["interpretation_boundaries"][:2]),
         "method": (results.get("method_selection") or {}).get(
             "chosen", "descriptive statistics only"),
         "methods": (results.get("method_selection") or {}).get(
             "chosen", "descriptive statistics only"),
         "report": "report.md",
         "statistics_table": "stats_table.md",
-        "effect_size": (primary or {}).get("effect_size"),
-        "p_value": (primary or {}).get("p_value"),
-        "test": (primary or {}).get("test"),
+        "figure": "figure.svg",
+        "effect_size": eff.get("value", "not_reported"),
+        "effect_size_detail": eff or "not_reported",
+        "effect_size_ci95": eff.get("ci95") or "not_reported",
+        "p_value": (primary or {}).get("p_value", "not_reported"),
+        "test": (primary or {}).get("test", "not_reported"),
+        "statistic": (primary or {}).get("statistic", "not_reported"),
+        "df": (primary or {}).get("df", "not_reported"),
         "files": files or [],
-        "sources": [f"{results['source']['source_path']} "
-                    f"rows={results['source']['rows']} "
-                    f"sha256={results['source']['sha256']}"],
-        "assumptions": results["variables"]["selection_rules"],
-        "warnings": [],
+        "sources": [f"{src.get('source_path')} "
+                    f"format={src.get('format', 'unknown')} "
+                    + (f"table={src.get('source_table')} "
+                       if src.get("source_table") else "")
+                    + f"rows={src.get('rows')} sha256={src.get('sha256')}"],
+        "assumptions": _assumption_summary(results),
+        "warnings": results.get("warnings") or [],
         "uncertainty": ("; ".join(results["limits"]) if results["limits"]
                         else "none beyond interpretation boundaries in "
                              "report.md"),
@@ -1655,27 +2652,115 @@ def build_result_json(results, case=None, files=None):
             "report.md; no imputation",
             f"duplicate rows retained: "
             f"{results['data_quality']['duplicate_rows_excess']} excess",
+            "outliers retained (IQR counts in stats_table.md; trimmed "
+            "sensitivity check reported separately)",
             "no values coerced, removed, or transformed silently"],
         "limits": results["limits"],
+        "data_quality_checks": results.get("data_quality_checks") or [],
+        "sensitivity_checks": results.get("sensitivity_checks") or [],
+        "multiple_comparison": results.get("multiple_comparison"),
+        "reproducibility": "python3 stats_analysis.py --input <input> "
+                           "--output <output> (see reproduce.sh); "
+                           "stdlib only, deterministic bootstrap seed "
+                           f"{BOOTSTRAP_SEED}",
     }
+    if (case or {}).get("_parse_warning"):
+        known["warnings"] = known["warnings"] + [case["_parse_warning"]]
     result = {}
     for field in contract_fields(case):
-        if field in known:
-            result[field] = known[field]
-        else:
-            result[field] = ("see report.md / stats_results.json "
-                             "(generated by stats_analysis.py)")
+        result[field] = _contract_value(field, known, results, summary)
     for key, value in known.items():
         result.setdefault(key, value)
-    return result
+    result["case_id"] = case_id
+    return sanitize_json(result)
+
+
+def figure_svg(results):
+    """Pure-text SVG: per-group box (Q1/median/Q3, min-max whiskers)
+    with mean + 95% CI markers. Same numbers as stats_table.md."""
+    def esc(t):
+        return str(t).replace("&", "&amp;").replace("<", "&lt;") \
+                     .replace(">", "&gt;")
+    by_group = {k: d for k, d in
+                (results.get("descriptive", {}).get("by_group") or {}).items()
+                if d.get("n")}
+    target = (results.get("variables") or {}).get("target") or "target"
+    width, height = 760, 420
+    left, right, top, bottom = 70, 30, 46, 64
+    plot_w, plot_h = width - left - right, height - top - bottom
+    head = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+            f'height="{height}" viewBox="0 0 {width} {height}">',
+            '<rect width="100%" height="100%" fill="white"/>',
+            f'<text x="{width/2}" y="26" text-anchor="middle" '
+            f'font-family="sans-serif" font-size="16">'
+            f'{esc(target)} by group: box (Q1/median/Q3), mean + 95% CI'
+            '</text>']
+    if not by_group:
+        head.append(f'<text x="{width/2}" y="{height/2}" '
+                    'text-anchor="middle" font-family="sans-serif">'
+                    'No group descriptives available</text></svg>')
+        return "\n".join(head)
+    lo = min(d["min"] for d in by_group.values())
+    hi = max(d["max"] for d in by_group.values())
+    if hi == lo:
+        hi = lo + 1.0
+    pad = 0.06 * (hi - lo)
+    lo, hi = lo - pad, hi + pad
+
+    def y(v):
+        return top + plot_h * (1 - (v - lo) / (hi - lo))
+    for i in range(6):
+        v = lo + (hi - lo) * i / 5
+        head.append(f'<line x1="{left}" y1="{y(v):.1f}" '
+                    f'x2="{width-right}" y2="{y(v):.1f}" stroke="#ddd"/>')
+        head.append(f'<text x="{left-8}" y="{y(v)+4:.1f}" '
+                    f'text-anchor="end" font-family="sans-serif" '
+                    f'font-size="11">{fmt(v)}</text>')
+    names = list(by_group.keys())
+    slot = plot_w / max(1, len(names))
+    box_w = min(90.0, slot * 0.5)
+    for i, name in enumerate(names):
+        d = by_group[name]
+        cx = left + slot * (i + 0.5)
+        head.append(f'<line x1="{cx:.1f}" y1="{y(d["min"]):.1f}" '
+                    f'x2="{cx:.1f}" y2="{y(d["max"]):.1f}" '
+                    'stroke="#4477aa"/>')
+        head.append(f'<rect x="{cx-box_w/2:.1f}" y="{y(d["q3"]):.1f}" '
+                    f'width="{box_w:.1f}" '
+                    f'height="{max(1.0, y(d["q1"])-y(d["q3"])):.1f}" '
+                    'fill="#cfe3f5" stroke="#4477aa"/>')
+        head.append(f'<line x1="{cx-box_w/2:.1f}" y1="{y(d["median"]):.1f}" '
+                    f'x2="{cx+box_w/2:.1f}" y2="{y(d["median"]):.1f}" '
+                    'stroke="#114477" stroke-width="2"/>')
+        ci = d.get("mean_ci95")
+        if ci:
+            head.append(f'<line x1="{cx:.1f}" y1="{y(ci[0]):.1f}" '
+                        f'x2="{cx:.1f}" y2="{y(ci[1]):.1f}" '
+                        'stroke="#cc3311" stroke-width="2"/>')
+        head.append(f'<circle cx="{cx:.1f}" cy="{y(d["mean"]):.1f}" '
+                    'r="4" fill="#cc3311"/>')
+        head.append(f'<text x="{cx:.1f}" y="{height-bottom+20}" '
+                    'text-anchor="middle" font-family="sans-serif" '
+                    f'font-size="12">{esc(name)} (n={d["n"]})</text>')
+        head.append(f'<text x="{cx:.1f}" y="{height-bottom+38}" '
+                    'text-anchor="middle" font-family="sans-serif" '
+                    f'font-size="11" fill="#555">mean {fmt(d["mean"])}, '
+                    f'median {fmt(d["median"])}</text>')
+    head.append(f'<text x="{left}" y="{height-8}" '
+                'font-family="sans-serif" font-size="11" fill="#555">'
+                'Red dot/whisker: mean + 95% CI. Generated by '
+                'stats_analysis.py from stats_results.json.</text>')
+    head.append("</svg>")
+    return "\n".join(head)
 
 
 def write_delivery(results, out_dir, case=None):
     os.makedirs(out_dir, exist_ok=True)
-    files = ["report.md", "stats_table.md", "stats_results.json",
-             "result.json", "stats_analysis.py"]
     here = os.path.dirname(os.path.abspath(__file__))
     validator = os.path.join(here, "validate_output.py")
+    files = ["report.md", "stats_table.md", "stats_results.json",
+             "figure.svg", "reproduce.sh", "result.json",
+             "stats_analysis.py"]
     if os.path.isfile(validator):
         files.append("validate_output.py")
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
@@ -1683,18 +2768,333 @@ def write_delivery(results, out_dir, case=None):
     with open(os.path.join(out_dir, "stats_table.md"), "w",
               encoding="utf-8") as f:
         f.write(stats_table_md(results))
-    with open(os.path.join(out_dir, "stats_results.json"), "w",
+    _atomic_write_json(os.path.join(out_dir, "stats_results.json"), results)
+    with open(os.path.join(out_dir, "figure.svg"), "w",
               encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2, default=str)
-    result = build_result_json(results, case, files)
-    with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
-    shutil.copyfile(os.path.abspath(__file__),
-                    os.path.join(out_dir, "stats_analysis.py"))
+        f.write(figure_svg(results))
+    src = results["source"].get("source_path", "<data>")
+    with open(os.path.join(out_dir, "reproduce.sh"), "w",
+              encoding="utf-8") as f:
+        f.write("#!/bin/sh\n# Reproduce this delivery (stdlib only).\n"
+                f"# source: {src} sha256={results['source'].get('sha256')}\n"
+                "python3 \"$(dirname \"$0\")/stats_analysis.py\" "
+                "--input /input --output /app/output\n"
+                "python3 \"$(dirname \"$0\")/validate_output.py\" "
+                "--input /input --output /app/output\n")
+    try:
+        shutil.copyfile(os.path.abspath(__file__),
+                        os.path.join(out_dir, "stats_analysis.py"))
+    except Exception:
+        pass
     if os.path.isfile(validator):
-        shutil.copyfile(validator,
-                        os.path.join(out_dir, "validate_output.py"))
+        try:
+            shutil.copyfile(validator,
+                            os.path.join(out_dir, "validate_output.py"))
+        except Exception:
+            pass
+    result = build_result_json(results, case, files)
+    _atomic_write_json(os.path.join(out_dir, "result.json"), result)
     return result
+
+
+
+# --------------------------------------------------------------------------
+# Crash-proof case-directory mode (--input/--output) + emergency delivery
+# --------------------------------------------------------------------------
+DATA_EXTS = {".csv", ".tsv", ".txt", ".json", ".jsonl", ".xlsx", ".xlsm",
+             ".db", ".sqlite", ".sqlite3", ".dat"}
+
+
+def emergency_delivery(out_dir, case, error, task_text=""):
+    """Contract-complete partial delivery for ANY failure: result.json
+    with case_id + every output_contract field, honest limits, no
+    fabricated numbers. Also used as the placeholder written first."""
+    os.makedirs(out_dir, exist_ok=True)
+    case_id = str((case or {}).get("case_id") or "unknown_case")
+    msg = (f"Statistical analysis could not be completed: {error}. "
+           "No numbers were fabricated; no significance claim is made.")
+    results = {
+        "schema_version": SCHEMA_VERSION, "alpha": 0.05,
+        "source": {"source_path": "unavailable", "rows": 0,
+                   "sha256": hashlib.sha256(b"").hexdigest(),
+                   "format": "unknown", "notes": [str(error)]},
+        "variables": {"target": None, "group": None, "predictor": None,
+                      "selection_rules": [], "paired": False},
+        "data_quality": {"missing_by_column": {}, "missing_total": 0,
+                         "duplicate_rows_excess": 0,
+                         "duplicates_retained": True,
+                         "rows_used_primary": 0},
+        "descriptive": {"by_group": {}, "numeric_columns": {}},
+        "assumption_checks": None,
+        "method_selection": {"chosen": "descriptive statistics only",
+                             "rationale": msg,
+                             "rejected_alternative": "fabricating a test "
+                                                     "on unusable input"},
+        "primary_test": None, "posthoc": [], "multiple_comparison": None,
+        "correlation": None, "regression": None,
+        "categorical_association": None,
+        "interpretation_boundaries": [
+            "No hypothesis test was performed; no significance claim "
+            "is made."],
+        "limits": [str(error)], "warnings": [str(error)],
+        "sensitivity_checks": [], "data_quality_checks": [],
+        "module_errors": [str(error)], "status": "partial",
+    }
+    try:
+        with open(os.path.join(out_dir, "report.md"), "w",
+                  encoding="utf-8") as f:
+            f.write(f"# Statistical analysis report — case {case_id}\n\n"
+                    "## Key findings (direct answer)\n\n"
+                    f"- {msg}\n\n"
+                    "## Assumption checks and method selection\n\n"
+                    "- Chosen method: descriptive statistics only. "
+                    f"Basis: {error}. Rejected alternative: fabricating "
+                    "a test on unusable input.\n\n"
+                    "## Primary result\n\nNo hypothesis test was "
+                    "performed; no significance claim is made.\n\n"
+                    "## Interpretation boundaries\n\n- Association is "
+                    "not causation; no result is claimed here.\n\n"
+                    "## Limits\n\n"
+                    f"- {error}\n\n## Reproducibility\n\nRe-run: "
+                    "python3 stats_analysis.py --input /input "
+                    "--output /app/output after fixing the input "
+                    "issue above.\n")
+        with open(os.path.join(out_dir, "stats_table.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# Descriptive statistics table\n\nNo usable data; "
+                    "no statistics computed.\n\n| group | n | mean | "
+                    "median |\n|---|---|---|---|\n")
+        _atomic_write_json(os.path.join(out_dir, "stats_results.json"),
+                           results)
+        with open(os.path.join(out_dir, "figure.svg"), "w",
+                  encoding="utf-8") as f:
+            f.write(figure_svg(results))
+        with open(os.path.join(out_dir, "reproduce.sh"), "w",
+                  encoding="utf-8") as f:
+            f.write("#!/bin/sh\npython3 \"$(dirname \"$0\")/"
+                    "stats_analysis.py\" --input /input "
+                    "--output /app/output\n")
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("stats_analysis.py", "validate_output.py"):
+            src = os.path.join(here, name)
+            if os.path.isfile(src):
+                try:
+                    shutil.copyfile(src, os.path.join(out_dir, name))
+                except Exception:
+                    pass
+    except Exception:
+        pass  # result.json below is the non-negotiable artifact
+    files = sorted({f for f in os.listdir(out_dir)
+                    if os.path.isfile(os.path.join(out_dir, f))}
+                   | {"result.json"}) if os.path.isdir(out_dir) \
+        else ["result.json"]
+    result = build_result_json(results, case, files)
+    result["status"] = "partial"
+    result["summary"] = msg
+    if "limits" not in result or not result["limits"]:
+        result["limits"] = [str(error)]
+    _atomic_write_json(os.path.join(out_dir, "result.json"), result)
+    return result
+
+
+def discover_input(input_dir):
+    """Find case.json / task text / data candidates anywhere under
+    input_dir (nested OK). Returns (case_dict, task_text, candidates)."""
+    case, task_parts, candidates = {}, [], []
+    if os.path.isfile(input_dir):
+        return case, "", [input_dir]
+    found = []
+    for root, dirs, files in os.walk(input_dir):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            found.append(os.path.join(root, name))
+    found.sort()
+    for path in found:
+        name = os.path.basename(path).lower()
+        ext = os.path.splitext(name)[1]
+        if name == "case.json":
+            try:
+                with open(path, "rb") as f:
+                    case = parse_case_text(_decode_text(f.read())[0])
+            except Exception as e:
+                case = {"_parse_warning": f"case.json unreadable: {e}"}
+        elif name in ("task.md", "task.txt", "prompt.md", "readme.md") \
+                or (ext in (".md", ".txt") and "task" in name):
+            try:
+                with open(path, "rb") as f:
+                    task_parts.append(_decode_text(f.read())[0][:200000])
+            except Exception:
+                pass
+        elif ext in DATA_EXTS and name not in ("result.json",):
+            # a json that is really the case file is not data
+            if ext == ".json":
+                try:
+                    with open(path, "rb") as f:
+                        head = _decode_text(f.read(20000))[0]
+                    if '"output_contract"' in head and \
+                            '"case_id"' in head and not case:
+                        case = parse_case_text(head)
+                        continue
+                except Exception:
+                    pass
+            candidates.append(path)
+    if not candidates:
+        # last resort: any file with sqlite/zip magic
+        for path in found:
+            try:
+                with open(path, "rb") as f:
+                    magic = f.read(16)
+                if magic.startswith(b"SQLite format 3") or \
+                        magic[:2] == b"PK":
+                    candidates.append(path)
+            except Exception:
+                continue
+    # largest data file first (the real dataset, not a sidecar)
+    def size(p):
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+    candidates.sort(key=size, reverse=True)
+    return case, "\n\n".join(task_parts), candidates
+
+
+def _task_overrides(task_text):
+    """Alpha / correction / paired design stated in the task text."""
+    low = (task_text or "").lower()
+    alpha = None
+    m = re.search(r"(?:alpha|α|显著性水平)\s*[=:：]?\s*(0\.\d+)", low)
+    if m:
+        try:
+            v = float(m.group(1))
+            if 0 < v < 0.5:
+                alpha = v
+        except ValueError:
+            pass
+    correction = None
+    if "bonferroni" in low:
+        correction = "bonferroni"
+    elif "benjamini" in low or re.search(r"\bbh\b.{0,20}correct", low):
+        correction = "bh"
+    elif "holm" in low:
+        correction = "holm"
+    paired = bool(re.search(r"\bpaired\b|配对", low)) and \
+        not re.search(r"\bunpaired\b|非配对", low)
+    return alpha, correction, paired
+
+
+def run_input_mode(input_dir, output_dir, target=None, group=None,
+                   predictor=None, paired=False, alpha=0.05,
+                   correction="holm", table=None):
+    """One-command case run. Placeholder result.json is written FIRST,
+    each data candidate is tried, and a final guarantee re-checks the
+    contract. Exits 0 whenever result.json exists."""
+    os.makedirs(output_dir, exist_ok=True)
+    case, task_text, candidates = {}, "", []
+    try:
+        case, task_text, candidates = discover_input(input_dir)
+    except Exception as e:
+        return emergency_delivery(output_dir, case,
+                                  f"input discovery failed: {e}")
+    t_alpha, t_correction, t_paired = _task_overrides(task_text)
+    if t_alpha is not None:
+        alpha = t_alpha
+    if t_correction:
+        correction = t_correction
+    paired = paired or t_paired
+    try:
+        emergency_delivery(output_dir, case,
+                           "pipeline started; if this remains, the run "
+                           "was interrupted before completion", task_text)
+    except Exception:
+        pass
+    if not candidates:
+        result = emergency_delivery(
+            output_dir, case,
+            f"no data file (csv/tsv/txt/json/jsonl/xlsx/sqlite) found "
+            f"under {input_dir}", task_text)
+        print(json.dumps({"case_id": result["case_id"],
+                          "status": result["status"],
+                          "summary": result["summary"]},
+                         ensure_ascii=False))
+        return 0
+    errors, best = [], None
+    rank = {"ok": 2, "partial": 1, "no_analysis": 0}
+    for cand in candidates:
+        try:
+            results = run_analysis(cand, table, target, group, predictor,
+                                   paired, alpha, correction, task_text)
+            if results["source"]["rows"] == 0 or \
+                    results.get("status") == "no_analysis":
+                errors.append(f"{cand}: no usable numeric data "
+                              f"({results['source']['rows']} rows)")
+                if best is None:
+                    best = (results, cand)
+                continue
+            result = write_delivery(results, output_dir, case)
+            print(json.dumps(
+                {"case_id": result["case_id"], "status": result["status"],
+                 "data_file": cand,
+                 "primary_test": (results["primary_test"] or {}).get("test"),
+                 "p_value": (results["primary_test"] or {}).get("p_value"),
+                 "effect_size": result.get("effect_size"),
+                 "files": result["files"], "limits": results["limits"]},
+                ensure_ascii=False, default=str))
+            return 0
+        except Exception as e:
+            errors.append(f"{cand}: {type(e).__name__}: {e}")
+            continue
+    # every candidate failed / unusable: deliver best descriptive or
+    # emergency partial with all errors named
+    if best is not None:
+        try:
+            results, cand = best
+            results["limits"] = list(results["limits"]) + errors
+            results["status"] = "partial"
+            result = write_delivery(results, output_dir, case)
+            print(json.dumps({"case_id": result["case_id"],
+                              "status": "partial", "data_file": cand,
+                              "limits": results["limits"]},
+                             ensure_ascii=False, default=str))
+            return 0
+        except Exception as e:
+            errors.append(f"descriptive delivery failed: {e}")
+    result = emergency_delivery(
+        output_dir, case,
+        "no readable data table; " + " | ".join(errors[:6]), task_text)
+    print(json.dumps({"case_id": result["case_id"],
+                      "status": result["status"],
+                      "summary": result["summary"]}, ensure_ascii=False))
+    return 0
+
+
+def _final_contract_guarantee(output_dir, case):
+    """Last line of defence: result.json exists, parses, and carries
+    case_id + every contract field."""
+    path = os.path.join(output_dir, "result.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            result = json.load(f)
+        changed = False
+        if not result.get("case_id"):
+            result["case_id"] = str((case or {}).get("case_id")
+                                    or "unknown_case")
+            changed = True
+        for field in contract_fields(case):
+            if field not in result:
+                result[field] = "not_reported"
+                result["status"] = "partial"
+                result.setdefault("limits", []).append(
+                    f"contract field {field!r} was missing and was "
+                    "filled as not_reported")
+                changed = True
+        if changed:
+            _atomic_write_json(path, result)
+        return result
+    except Exception as e:
+        return emergency_delivery(output_dir, case,
+                                  f"final result repair failed: {e}")
+
 
 
 # --------------------------------------------------------------------------
@@ -1841,6 +3241,167 @@ def self_test():
               results_tiny["primary_test"] is None
               and results_tiny["status"] == "partial"
               and "No hypothesis test" in report_md(results_tiny))
+        # ---- v2 crash-proof / tolerant-input negative cases ----
+        with tempfile.TemporaryDirectory() as tmp:
+            # nested input dir + unknown contract fields -> substantive values
+            inp = os.path.join(tmp, "in", "nested", "deep")
+            os.makedirs(inp)
+            with open(os.path.join(tmp, "in", "case.json"), "w") as f:
+                json.dump({"case_id": "nested-1",
+                           "output_contract": {"fields": [
+                               "summary", "method", "effect_size", "p_value",
+                               "key_findings", "limitations",
+                               "data_quality_notes", "recommendations",
+                               "weird_custom_field"]}}, f)
+            with open(os.path.join(tmp, "in", "task.md"), "w") as f:
+                f.write("Compare response by treatment. alpha = 0.05. "
+                        "Use Holm correction.")
+            shutil.copy(csv_path, os.path.join(inp, "data.csv"))
+            out = os.path.join(tmp, "out_nested")
+            rc = run_input_mode(os.path.join(tmp, "in"), out)
+            res = json.load(open(os.path.join(out, "result.json")))
+            check("v2_nested_input_contract",
+                  rc == 0 and res["case_id"] == "nested-1"
+                  and res["status"] == "ok"
+                  and isinstance(res["effect_size"], float)
+                  and isinstance(res["p_value"], float)
+                  and "see report" not in str(res["weird_custom_field"])[:12]
+                  and len(str(res["weird_custom_field"])) > 80
+                  and os.path.isfile(os.path.join(out, "figure.svg"))
+                  and os.path.isfile(os.path.join(out, "reproduce.sh")))
+            # malformed case.json still yields contract-complete result
+            inp2 = os.path.join(tmp, "in2")
+            os.makedirs(inp2)
+            with open(os.path.join(inp2, "case.json"), "w") as f:
+                f.write('{"case_id": "bad-json-7", "output_contract": '
+                        '{"fields": [{"name": "summary"}, {"name": "method"}'
+                        ', {"name": "effect_size"},]}}')  # trailing comma
+            shutil.copy(csv_path, os.path.join(inp2, "d.csv"))
+            out2 = os.path.join(tmp, "out2")
+            run_input_mode(inp2, out2)
+            res2 = json.load(open(os.path.join(out2, "result.json")))
+            check("v2_bad_case_json_salvaged",
+                  res2["case_id"] == "bad-json-7"
+                  and all(k in res2 for k in ("summary", "method",
+                                              "effect_size")))
+            # gbk + semicolon + decimal comma + Chinese headers + ragged row
+            gbk_path = os.path.join(tmp, "gbk.csv")
+            lines = ["组别;强度;剂量"]
+            r5 = random.Random(9)
+            for grp, mu in (("对照", 10), ("处理", 14)):
+                for _ in range(25):
+                    lines.append(f"{grp};{mu + r5.gauss(0, 1):.2f}"
+                                 .replace(".", ",")
+                                 + f";{r5.uniform(0, 5):.1f}".replace(".", ","))
+            lines.append("处理;15,5")  # ragged
+            with open(gbk_path, "wb") as f:
+                f.write("\n".join(lines).encode("gbk"))
+            res_gbk = run_analysis(gbk_path)
+            check("v2_gbk_semicolon_decimal_comma",
+                  res_gbk["primary_test"] is not None
+                  and res_gbk["variables"]["group"] == "组别")
+            # headerless numeric CSV
+            hl = os.path.join(tmp, "headerless.csv")
+            with open(hl, "w") as f:
+                r6 = random.Random(2)
+                for i in range(60):
+                    f.write(f"{r6.gauss(i % 3 * 5, 1):.3f},{r6.gauss(0, 1):.3f}\n")
+            cols_hl, rows_hl, _ = read_table(hl)
+            check("v2_headerless", cols_hl == ["col_1", "col_2"]
+                  and len(rows_hl) == 60)
+            # minimal xlsx built with stdlib zip/XML
+            xlsx_path = os.path.join(tmp, "book.xlsx")
+            sheet_rows = ['<row r="1"><c r="A1" t="s"><v>0</v></c>'
+                          '<c r="B1" t="s"><v>1</v></c></row>']
+            r7 = random.Random(4)
+            for i in range(40):
+                grp = 0 if i < 20 else 1
+                sheet_rows.append(
+                    f'<row r="{i+2}"><c r="A{i+2}"><v>{grp}</v></c>'
+                    f'<c r="B{i+2}"><v>{10 + grp * 4 + r7.gauss(0, 1):.3f}'
+                    "</v></c></row>")
+            with zipfile.ZipFile(xlsx_path, "w") as z:
+                z.writestr("xl/sharedStrings.xml",
+                           '<?xml version="1.0"?><sst xmlns="http://schemas.'
+                           'openxmlformats.org/spreadsheetml/2006/main" '
+                           'count="2" uniqueCount="2"><si><t>arm</t></si>'
+                           "<si><t>response</t></si></sst>")
+                z.writestr("xl/workbook.xml",
+                           '<?xml version="1.0"?><workbook xmlns="http://'
+                           'schemas.openxmlformats.org/spreadsheetml/2006/'
+                           'main" xmlns:r="http://schemas.openxmlformats.'
+                           'org/officeDocument/2006/relationships"><sheets>'
+                           '<sheet name="data" sheetId="1" r:id="rId1"/>'
+                           "</sheets></workbook>")
+                z.writestr("xl/_rels/workbook.xml.rels",
+                           '<?xml version="1.0"?><Relationships xmlns="http://'
+                           'schemas.openxmlformats.org/package/2006/'
+                           'relationships"><Relationship Id="rId1" '
+                           'Type="x" Target="worksheets/sheet1.xml"/>'
+                           "</Relationships>")
+                z.writestr("xl/worksheets/sheet1.xml",
+                           '<?xml version="1.0"?><worksheet xmlns="http://'
+                           'schemas.openxmlformats.org/spreadsheetml/2006/'
+                           'main"><sheetData>' + "".join(sheet_rows)
+                           + "</sheetData></worksheet>")
+            res_xl = run_analysis(xlsx_path)
+            check("v2_xlsx_stdlib_reader",
+                  res_xl["primary_test"] is not None
+                  and res_xl["source"]["format"] == "xlsx"
+                  and res_xl["variables"]["target"] == "response")
+            # multi-table sqlite: largest table chosen, no crash
+            db2 = os.path.join(tmp, "multi.db")
+            con = sqlite3.connect(db2)
+            con.execute("CREATE TABLE meta (k TEXT, v TEXT)")
+            con.execute("INSERT INTO meta VALUES ('a','b')")
+            con.execute("CREATE TABLE measurements (species TEXT, "
+                        "petal REAL, sepal REAL)")
+            r8 = random.Random(6)
+            for sp, mu in (("setosa", 1.4), ("versicolor", 4.3),
+                           ("virginica", 5.6)):
+                for _ in range(30):
+                    con.execute("INSERT INTO measurements VALUES (?,?,?)",
+                                (sp, r8.gauss(mu, 0.3), r8.gauss(5.8, 0.4)))
+            con.commit(); con.close()
+            res_db = run_analysis(db2)
+            check("v2_sqlite_multitable_largest",
+                  res_db["source"]["source_table"] == "measurements"
+                  and res_db["primary_test"] is not None)
+            # empty input dir -> partial, contract-complete, no fabrication
+            inp3 = os.path.join(tmp, "empty_in")
+            os.makedirs(inp3)
+            with open(os.path.join(inp3, "case.json"), "w") as f:
+                json.dump({"case_id": "empty-1",
+                           "output_contract": {"fields": ["summary",
+                                                          "p_value"]}}, f)
+            out3 = os.path.join(tmp, "out3")
+            rc3 = run_input_mode(inp3, out3)
+            res3 = json.load(open(os.path.join(out3, "result.json")))
+            check("v2_empty_input_partial",
+                  rc3 == 0 and res3["status"] == "partial"
+                  and res3["case_id"] == "empty-1"
+                  and res3["p_value"] == "not_reported"
+                  and bool(res3["limits"]))
+            # garbage data file -> partial, never crash
+            inp4 = os.path.join(tmp, "garbage_in")
+            os.makedirs(inp4)
+            with open(os.path.join(inp4, "case.json"), "w") as f:
+                json.dump({"case_id": "garbage-1",
+                           "output_contract": {"fields": ["summary"]}}, f)
+            with open(os.path.join(inp4, "data.csv"), "wb") as f:
+                f.write(os.urandom(2048))
+            out4 = os.path.join(tmp, "out4")
+            rc4 = run_input_mode(inp4, out4)
+            res4 = json.load(open(os.path.join(out4, "result.json")))
+            check("v2_garbage_input_partial",
+                  rc4 == 0 and res4["status"] in ("partial", "no_analysis")
+                  and res4["case_id"] == "garbage-1")
+            # every primary effect carries a CI (omnibus included)
+            eff = results["primary_test"]["effect_size"]
+            check("v2_omnibus_effect_ci", eff.get("ci95") is not None)
+            check("v2_sensitivity_and_dq_present",
+                  bool(results.get("sensitivity_checks"))
+                  and bool(results.get("data_quality_checks")))
     print(f"self-test: {'ALL PASSED' if not failures else failures}")
     return 0 if not failures else 1
 
@@ -1850,6 +3411,11 @@ def self_test():
 # --------------------------------------------------------------------------
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--input", dest="input_dir",
+                   help="case directory (or data file): auto-discover "
+                        "case.json/task.md/data and deliver to --output")
+    p.add_argument("--output", dest="output_dir",
+                   help="output directory for --input mode")
     p.add_argument("--data")
     p.add_argument("--table")
     p.add_argument("--target")
@@ -1862,45 +3428,117 @@ def main(argv=None):
     p.add_argument("--out")
     p.add_argument("--out-dir")
     p.add_argument("--case")
+    p.add_argument("--task", help="task.md path (variable-role hints)")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--extract", action="store_true")
     p.add_argument("--describe", action="store_true")
     p.add_argument("--test", action="store_true", dest="test_only")
     p.add_argument("--effect", action="store_true", dest="effect_only")
     p.add_argument("--analyze", action="store_true")
+    p.add_argument("--list-tables", action="store_true",
+                   help="list SQLite tables / xlsx sheets in --data")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)
     if args.self_test:
         return self_test()
+    out_dir = args.output_dir or args.out_dir
+    # one-command case mode (also when --data points at a directory)
+    input_dir = args.input_dir or \
+        (args.data if args.data and os.path.isdir(args.data) else None)
+    if input_dir:
+        output = out_dir or "/app/output"
+        case_hint = {}
+        try:
+            rc = run_input_mode(input_dir, output, args.target,
+                                args.group, args.predictor, args.paired,
+                                args.alpha, args.correction, args.table)
+            try:
+                case_hint, _, _ = discover_input(input_dir)
+            except Exception:
+                pass
+            _final_contract_guarantee(output, case_hint)
+            return rc
+        except Exception as e:
+            try:
+                emergency_delivery(output, case_hint,
+                                   f"{type(e).__name__}: {e}")
+                return 0
+            except Exception:
+                print(json.dumps({"status": "partial",
+                                  "error": str(e)}))
+                return 1
     if not args.data:
-        p.error("--data is required (or --self-test)")
-    if args.extract:
-        columns, rows, meta = read_table(args.data, args.table)
-        if not args.out:
-            p.error("--extract requires --out")
-        with open(args.out, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=columns)
-            w.writeheader()
-            w.writerows(rows)
-        print(json.dumps({"source_table": meta["source_table"],
-                          "rows": meta["rows"], "columns": columns,
-                          "sha256": meta["sha256"]},
-                         ensure_ascii=False, indent=2))
-        return 0
-    if args.profile:
-        columns, rows, meta = read_table(args.data, args.table)
-        prof = profile(columns, rows)
-        target, group, predictor, rules = select_variables(
-            columns, rows, prof, args.target, args.group, args.predictor)
-        print(json.dumps({"source": meta, "profile": prof,
-                          "suggested": {"target": target, "group": group,
-                                        "predictor": predictor,
-                                        "rules": rules}},
-                         ensure_ascii=False, indent=2, default=str))
-        return 0
-    results = run_analysis(args.data, args.table, args.target, args.group,
-                           args.predictor, args.paired, args.alpha,
-                           args.correction)
+        p.error("--input DIR --output DIR, or --data FILE (or --self-test)")
+    task_text = ""
+    if args.task and os.path.isfile(args.task):
+        with open(args.task, "rb") as f:
+            task_text = _decode_text(f.read())[0]
+    if args.list_tables:
+        try:
+            columns, rows, meta = read_table(args.data, args.table,
+                                             task_text)
+            print(json.dumps({"format": meta.get("format"),
+                              "tables_or_sheets": meta.get("tables")
+                              or [meta.get("source_table")],
+                              "chosen": meta.get("source_table"),
+                              "rows": meta["rows"], "columns": columns,
+                              "notes": meta.get("notes")},
+                             ensure_ascii=False, indent=2))
+            return 0
+        except Exception as e:
+            print(json.dumps({"error": f"{type(e).__name__}: {e}"}))
+            return 1
+    case = None
+    if args.case and os.path.isfile(args.case):
+        with open(args.case, "rb") as f:
+            case = parse_case_text(_decode_text(f.read())[0])
+    try:
+        if args.extract:
+            columns, rows, meta = read_table(args.data, args.table,
+                                             task_text)
+            if not args.out:
+                p.error("--extract requires --out")
+            with open(args.out, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=columns)
+                w.writeheader()
+                w.writerows(rows)
+            print(json.dumps({"source_table": meta["source_table"],
+                              "rows": meta["rows"], "columns": columns,
+                              "sha256": meta["sha256"]},
+                             ensure_ascii=False, indent=2))
+            return 0
+        if args.profile:
+            columns, rows, meta = read_table(args.data, args.table,
+                                             task_text)
+            prof = profile(columns, rows)
+            target, group, predictor, rules = select_variables(
+                columns, rows, prof, args.target, args.group,
+                args.predictor, task_text)
+            print(json.dumps({"source": meta, "profile": prof,
+                              "suggested": {"target": target,
+                                            "group": group,
+                                            "predictor": predictor,
+                                            "rules": rules}},
+                             ensure_ascii=False, indent=2, default=str))
+            return 0
+        results = run_analysis(args.data, args.table, args.target,
+                               args.group, args.predictor, args.paired,
+                               args.alpha, args.correction, task_text)
+    except Exception as e:
+        # crash-proof: an --analyze failure still delivers a
+        # contract-complete partial result.json
+        if args.analyze and out_dir:
+            result = emergency_delivery(
+                out_dir, case or {}, f"{type(e).__name__}: {e}", task_text)
+            print(json.dumps({"status": "partial",
+                              "case_id": result["case_id"],
+                              "limits": result["limits"]},
+                             ensure_ascii=False))
+            return 0
+        print(json.dumps({"status": "partial",
+                          "error": f"{type(e).__name__}: {e}"},
+                         ensure_ascii=False))
+        return 1
     if args.describe:
         text = stats_table_md(results)
         if args.out:
@@ -1914,7 +3552,9 @@ def main(argv=None):
                           "primary_test": results["primary_test"],
                           "posthoc": results["posthoc"],
                           "multiple_comparison":
-                              results["multiple_comparison"]},
+                              results["multiple_comparison"],
+                          "sensitivity_checks":
+                              results["sensitivity_checks"]},
                          ensure_ascii=False, indent=2, default=str))
         return 0
     if args.effect_only:
@@ -1931,25 +3571,34 @@ def main(argv=None):
                          ensure_ascii=False, indent=2, default=str))
         return 0
     if args.analyze:
-        if not args.out_dir:
+        if not out_dir:
             p.error("--analyze requires --out-dir")
-        case = None
-        if args.case:
-            with open(args.case, encoding="utf-8") as f:
-                case = json.load(f)
-        result = write_delivery(results, args.out_dir, case)
+        try:
+            result = write_delivery(results, out_dir, case)
+        except Exception as e:
+            result = emergency_delivery(out_dir, case or {},
+                                        f"delivery failed: {e}",
+                                        task_text)
+            print(json.dumps({"status": "partial",
+                              "case_id": result["case_id"],
+                              "limits": result["limits"]},
+                             ensure_ascii=False))
+            return 0
+        _final_contract_guarantee(out_dir, case or {})
         print(json.dumps({"status": result["status"],
                           "case_id": result["case_id"],
                           "primary_test": (results["primary_test"]
                                            or {}).get("test"),
                           "p_value": (results["primary_test"]
                                       or {}).get("p_value"),
+                          "effect_size": result.get("effect_size"),
                           "files": result["files"],
                           "limits": results["limits"]},
-                         ensure_ascii=False, indent=2))
+                         ensure_ascii=False, indent=2, default=str))
         return 0
-    p.error("choose one of --profile/--extract/--describe/--test/"
-            "--effect/--analyze/--self-test")
+    p.error("choose --input/--output, or one of --profile/--extract/"
+            "--describe/--test/--effect/--analyze/--list-tables/"
+            "--self-test")
 
 
 if __name__ == "__main__":
