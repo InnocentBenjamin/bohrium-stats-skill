@@ -1,0 +1,20 @@
+{
+  "case_id": "example-case-001",
+  "output_contract": {
+    "fields": [
+      {
+        "name": "summary"
+      },
+      {
+        "name": "method"
+      },
+      {
+        "name": "effect_size"
+      },
+      {
+        "name": "p_value"
+      }
+    ]
+  },
+  "_comment": "Synthetic example contract shape only; real case.json comes from /input/case.json"
+}

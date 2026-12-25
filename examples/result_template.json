@@ -1,0 +1,29 @@
+{
+  "_comment": "Template only. Copy every output_contract field from /input/case.json verbatim (never drop/rename), then add the fields below. stats_analysis.py --analyze generates this file for you; delete _comment if writing by hand. Mapping rules and status table are in SKILL.md.",
+  "case_id": "<from case.json>",
+  "status": "ok | partial | no_analysis (see status table in SKILL.md)",
+  "summary": "generated significance sentence: named test + statistic + exact p + effect size + 95% CI",
+  "method": "chosen test name from decision table",
+  "files": [
+    "report.md",
+    "stats_table.md",
+    "stats_results.json",
+    "result.json",
+    "stats_analysis.py",
+    "validate_output.py"
+  ],
+  "sources": [
+    "input file/table, rows, sha256 from stats_results.json source"
+  ],
+  "assumptions": [
+    "target/group/predictor selection rules that fired"
+  ],
+  "warnings": [],
+  "uncertainty": "limits or 'none beyond interpretation boundaries'",
+  "change_records": [
+    "missing handling with counts; duplicates retained; no silent transforms"
+  ],
+  "limits": [
+    "required when status is partial"
+  ]
+}
