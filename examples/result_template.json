@@ -1,29 +1,19 @@
 {
-  "_comment": "Template only. Copy every output_contract field from /input/case.json verbatim (never drop/rename), then add the fields below. stats_analysis.py --analyze generates this file for you; delete _comment if writing by hand. Mapping rules and status table are in SKILL.md.",
+  "_comment": "Template only. stats_analysis.py --input/--output generates result.json with case_id + every output_contract field filled substantively (unknown fields matched by keyword, never a bare file pointer) plus the fields below.",
   "case_id": "<from case.json>",
-  "status": "ok | partial | no_analysis (see status table in SKILL.md)",
-  "summary": "generated significance sentence: named test + statistic + exact p + effect size + 95% CI",
-  "method": "chosen test name from decision table",
-  "files": [
-    "report.md",
-    "stats_table.md",
-    "stats_results.json",
-    "result.json",
-    "stats_analysis.py",
-    "validate_output.py"
-  ],
-  "sources": [
-    "input file/table, rows, sha256 from stats_results.json source"
-  ],
-  "assumptions": [
-    "target/group/predictor selection rules that fired"
-  ],
+  "status": "ok | partial | no_analysis (ok only when full delivery + primary test + validator passes)",
+  "summary": "generated sentence: named test + statistic + df + exact p + effect size + 95% CI",
+  "method": "decision-table-chosen test name",
+  "effect_size": 0.0,
+  "effect_size_detail": {"name": "eta-squared", "value": 0.0, "ci95": [0.0, 0.0], "magnitude": "large"},
+  "p_value": 0.0,
+  "files": ["report.md", "stats_table.md", "stats_results.json", "figure.svg", "reproduce.sh", "result.json", "stats_analysis.py", "validate_output.py"],
+  "sources": ["input file format/table rows= sha256="],
+  "assumptions": ["variable-selection rules fired", "normality/variance check values"],
   "warnings": [],
   "uncertainty": "limits or 'none beyond interpretation boundaries'",
-  "change_records": [
-    "missing handling with counts; duplicates retained; no silent transforms"
-  ],
-  "limits": [
-    "required when status is partial"
-  ]
+  "change_records": ["missing handling with counts; duplicates/outliers retained; no silent transforms"],
+  "data_quality_checks": ["duplicates/missing/constant/zero-inflated/label-column findings"],
+  "sensitivity_checks": [{"check": "rank counterpart", "conclusion_unchanged": true}],
+  "limits": ["required when status is partial"]
 }

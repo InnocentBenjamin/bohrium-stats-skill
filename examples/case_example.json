@@ -2,19 +2,13 @@
   "case_id": "example-case-001",
   "output_contract": {
     "fields": [
-      {
-        "name": "summary"
-      },
-      {
-        "name": "method"
-      },
-      {
-        "name": "effect_size"
-      },
-      {
-        "name": "p_value"
-      }
+      {"name": "summary"},
+      {"name": "method"},
+      {"name": "effect_size"},
+      {"name": "p_value"},
+      {"name": "key_findings"},
+      {"name": "limitations"}
     ]
   },
-  "_comment": "Synthetic example contract shape only; real case.json comes from /input/case.json"
+  "_comment": "Synthetic example contract shape only; real case.json comes from /input/case.json. Unknown fields (key_findings/limitations) are filled substantively by keyword matching."
 }
