@@ -3,7 +3,7 @@ name: statistical-analysis-interpretation
 description: Turn unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, nested dirs, any encoding/delimiter) into a complete, auditable statistical analysis. Use when asked to analyze data statistically, compare groups, test a hypothesis, choose a statistical test, compute effect sizes/confidence intervals/p-values, correlate variables, fit a regression, or interpret results. Step 1 is one deterministic stdlib-only baseline command (assumption checks, decision-table test choice with rationale + rejected alternative, effect size + 95% CI + exact p, Holm-corrected post-hoc, sensitivity and data-quality checks, figure, contract-complete result.json, degrading to partial instead of crashing); step 2 is a mandatory task-specific check that the variables/design actually match the task's question, rerunning with explicit flags if not, and landing a short task-worded interpretation in the report. Never invents data, units, sample sizes, or significance.
 ---
 
-# Statistical Analysis & Interpretation Skill (v4, baseline + refinement)
+# Statistical Analysis & Interpretation Skill (v5, baseline + refinement)
 
 ## STEP 1 — safety baseline: run this one command first, before reading anything else
 
@@ -43,7 +43,10 @@ Only add flags when the task explicitly dictates them:
 `--target/--group/--predictor` (variable roles), `--paired` (paired
 design), `--alpha`, `--correction holm|bonferroni|bh`, `--table`
 (SQLite table / xlsx sheet). Task-text cues (named target/group,
-alpha, correction, paired) are also parsed automatically.
+alpha, correction, paired — including before/after wording) are also parsed automatically.
+Paired designs: wide pre/post columns get the paired test as primary
+(not OLS R²); long format pairs are matched by subject-ID column when
+one exists, never silently by shuffled row order.
 
 ## STEP 2 — mandatory task-specific refinement check (never skip)
 
