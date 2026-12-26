@@ -1720,6 +1720,21 @@ def stats_table_md(results):
             f"| {fmt(d['sd'])} | {fmt(d['median'])} | {fmt(d['q1'])} | "
             f"{fmt(d['q3'])} | {fmt(d['min'])} | {fmt(d['max'])} | "
             f"{fmt(d.get('skewness'))} |")
+    cat = results.get("categorical_association")
+    if cat and cat.get("table") and cat.get("row_levels") \
+            and cat.get("col_levels"):
+        lines += ["", f"## Contingency table: {cat['columns'][0]} x "
+                  f"{cat['columns'][1]} (counts, row %)", "",
+                  f"| {cat['columns'][0]} \\ {cat['columns'][1]} | "
+                  + " | ".join(str(c) for c in cat["col_levels"])
+                  + " | row n |",
+                  "|" + "---|" * (len(cat["col_levels"]) + 2)]
+        for lvl, counts in zip(cat["row_levels"], cat["table"]):
+            rn = sum(counts)
+            cells = " | ".join(
+                f"{c} ({100.0 * c / rn:.1f}%)" if rn else f"{c}"
+                for c in counts)
+            lines.append(f"| {lvl} | {cells} | {rn} |")
     lines.append("")
     return "\n".join(lines)
 
@@ -1757,8 +1772,14 @@ def report_md(results):
             f"{s['check']}: {'conclusion unchanged' if s.get('conclusion_unchanged') else 'conclusion CHANGES — see Sensitivity checks'}"
             for s in sens)
         lines.append(f"- **Robustness:** {verdicts}.")
-    lines.append("- **Figure:** figure.svg (group box + mean 95% CI; "
-                 "same numbers as stats_table.md).")
+    if results.get("categorical_association") and not \
+            results["descriptive"].get("by_group"):
+        lines.append("- **Figure:** figure.svg (row-proportion bars "
+                     "from the contingency table; same numbers as "
+                     "stats_table.md).")
+    else:
+        lines.append("- **Figure:** figure.svg (group box + mean 95% "
+                     "CI; same numbers as stats_table.md).")
     lines.append("")
     lines += ["## Data and provenance", "",
               f"- Source: {results['source']['source_path']}"
@@ -1928,9 +1949,25 @@ def report_md(results):
                   f"df = {cat['df']}, p = {fmt_p(cat.get('primary_p_value', cat['p_value']))}, "
                   f"Cramer's V = {fmt(cat['effect_size']['value'])} "
                   f"(95% CI {fmt_ci(cat['effect_size'].get('ci95'))}), "
-                  f"n = {cat['n']}."
+                  f"n = {cat['n']}, minimum expected count = "
+                  f"{fmt(cat.get('expected_min'))}."
                   + (f" Warning: {cat['warning']}." if cat.get("warning")
                      else ""), ""]
+        if cat.get("table") and cat.get("row_levels") \
+                and cat.get("col_levels"):
+            lines += [f"Contingency table (counts; row % of "
+                      f"{cat['columns'][0]} in parentheses):", "",
+                      f"| {cat['columns'][0]} \\ {cat['columns'][1]} | "
+                      + " | ".join(str(c) for c in cat["col_levels"])
+                      + " | row n |",
+                      "|" + "---|" * (len(cat["col_levels"]) + 2)]
+            for lvl, counts in zip(cat["row_levels"], cat["table"]):
+                rn = sum(counts)
+                cells = " | ".join(
+                    f"{c} ({100.0 * c / rn:.1f}%)" if rn else f"{c}"
+                    for c in counts)
+                lines.append(f"| {lvl} | {cells} | {rn} |")
+            lines.append("")
     sens = results.get("sensitivity_checks") or []
     if sens:
         lines += ["## Sensitivity checks (robustness)", "",
@@ -2381,8 +2418,133 @@ def run_analysis(data_path, table=None, target=None, group=None,
     results["data_quality_checks"] = _data_quality_checks(
         columns, rows, prof, results)
     if target is None:
-        limits.append("no usable numeric target column; descriptive "
+        # Categorical-only data (e.g. cured yes/no by treatment arm):
+        # the decision table's categorical x categorical row must still
+        # run as the PRIMARY analysis. Previously this returned
+        # no_analysis even for a clean 2x2 table, although chi_square()
+        # existed as a secondary module only.
+        cat_cands = [c for c in prof["categorical_columns"]
+                     if 2 <= prof["columns"][c].get("n_levels", 0) <= 12]
+        axis_a = axis_b = None
+        if len(cat_cands) >= 2:
+            hinted_a = [c for c in cat_cands
+                        if any(h in c.lower() for h in GROUP_HINTS)]
+            axis_a = group if group in cat_cands else (
+                hinted_a[0] if hinted_a else cat_cands[0])
+            rest = [c for c in cat_cands if c != axis_a]
+            hinted_b = [c for c in rest
+                        if any(h in c.lower() for h in TARGET_HINTS)]
+            mentioned_b = [c for c in rest
+                           if task_text and c.lower() in task_text.lower()]
+            axis_b = (hinted_b or mentioned_b or rest)[0]
+        if axis_a and axis_b:
+            pairs = [(str(r.get(axis_a)), str(r.get(axis_b))) for r in rows
+                     if not _is_missing(r.get(axis_a))
+                     and not _is_missing(r.get(axis_b))]
+            a_levels = sorted({p[0] for p in pairs})
+            b_levels = sorted({p[1] for p in pairs})
+            if len(pairs) >= 10 and len(a_levels) >= 2 \
+                    and len(b_levels) >= 2:
+                table_counts = [[sum(1 for p in pairs
+                                      if p[0] == a and p[1] == b)
+                                 for b in b_levels] for a in a_levels]
+                cat = chi_square(table_counts)
+                cat["columns"] = [axis_a, axis_b]
+                cat["row_levels"], cat["col_levels"] = a_levels, b_levels
+                results["categorical_association"] = cat
+                fisher_primary = cat.get("primary_p_value") is not None
+                primary = {
+                    "test": ("Fisher exact test (2x2 table, expected "
+                             "count < 5; chi-square statistic reported "
+                             "descriptively)" if fisher_primary
+                             else cat["test"]),
+                    "statistic_name": "chi2",
+                    "statistic": cat["statistic"], "df": cat["df"],
+                    "p_value": cat.get("primary_p_value", cat["p_value"]),
+                    "effect_size": cat["effect_size"],
+                    "estimate": {}, "n": cat["n"],
+                    "columns": [axis_a, axis_b],
+                    "row_levels": a_levels, "col_levels": b_levels,
+                    "table": table_counts,
+                    "expected_min": cat["expected_min"]}
+                if "fisher_exact_p" in cat:
+                    primary["fisher_exact_p"] = cat["fisher_exact_p"]
+                    primary["chi_square_p"] = cat["p_value"]
+                results["primary_test"] = primary
+                results["variables"]["target"] = axis_b
+                results["variables"]["group"] = axis_a
+                rules.append(
+                    f"target={axis_b}, group={axis_a}: no numeric "
+                    "column, so the categorical x categorical row of "
+                    "the decision table is the primary analysis "
+                    "(contingency table in report.md/stats_table.md)")
+                results["assumption_checks"] = {
+                    "categorical": {
+                        "expected_min_count": cat["expected_min"],
+                        "warning": cat.get("warning"),
+                        "note": "chi-square approximation needs expected "
+                                "counts >= 5; Fisher exact is primary "
+                                "for a 2x2 table below that"}}
+                results["method_selection"] = {
+                    "chosen": primary["test"],
+                    "rationale": (
+                        f"both variables are categorical ({axis_a} x "
+                        f"{axis_b}, {len(a_levels)}x{len(b_levels)} "
+                        f"table, n = {cat['n']}, minimum expected count "
+                        f"= {fmt(cat['expected_min'])}); no numeric "
+                        "outcome exists, so association in the "
+                        "contingency table is the primary question and "
+                        "Cramer's V with bootstrap 95% CI is the effect "
+                        "size"),
+                    "rejected_alternative": (
+                        "t-test/ANOVA/correlation/regression (no numeric "
+                        "outcome variable in the data)")}
+                results["multiple_comparison"] = {
+                    "family": "single primary comparison; no correction "
+                              "required", "method": "none", "m": 1}
+                results["data_quality"]["rows_used_primary"] = len(pairs)
+                if len(pairs) < len(rows):
+                    limits.append(
+                        f"{len(rows) - len(pairs)} row(s) missing "
+                        f"{axis_a} or {axis_b} excluded listwise from "
+                        "the contingency table")
+                if cat.get("warning") and not fisher_primary:
+                    limits.append(cat["warning"] + "; interpret the "
+                                  "chi-square p-value cautiously")
+                if "fisher_exact_p" in cat:
+                    results["sensitivity_checks"] = [{
+                        "check": "chi-square vs Fisher exact (2x2)",
+                        "detail": (f"chi-square p = "
+                                   f"{fmt_p(cat['p_value'])}, Fisher "
+                                   f"exact p = "
+                                   f"{fmt_p(cat['fisher_exact_p'])} at "
+                                   f"alpha = {alpha}."),
+                        "conclusion_unchanged":
+                            (cat["p_value"] < alpha)
+                            == (cat["fisher_exact_p"] < alpha)}]
+                else:
+                    results["sensitivity_checks"] = [{
+                        "check": "expected-count adequacy",
+                        "detail": (f"minimum expected cell count = "
+                                   f"{fmt(cat['expected_min'])} "
+                                   f"({'adequate' if cat['expected_min'] >= 5 else 'below 5: approximation fragile'})."),
+                        "conclusion_unchanged":
+                            cat["expected_min"] >= 5}]
+                results["status"] = "ok" if \
+                    cat["effect_size"].get("ci95") is not None \
+                    else "partial"
+                return results
+        limits.append("no usable numeric target column and no pair of "
+                      "categorical columns (2-12 levels each, n >= 10) "
+                      "for a contingency-table test; descriptive "
                       "profile only, no test performed")
+        results["method_selection"] = {
+            "chosen": "descriptive statistics only",
+            "rationale": "data contain neither a numeric outcome nor "
+                         "two usable categorical variables (see "
+                         "limits); no test was fabricated",
+            "rejected_alternative": "hypothesis test on insufficient / "
+                                    "degenerate data"}
         results["status"] = "no_analysis"
         return results
     # group values for target
@@ -2696,6 +2858,57 @@ def figure_svg(results):
             f'{esc(target)} by group: box (Q1/median/Q3), mean + 95% CI'
             '</text>']
     if not by_group:
+        cat = results.get("categorical_association") or {}
+        if cat.get("table") and cat.get("row_levels") \
+                and cat.get("col_levels"):
+            # categorical-only delivery: row-proportion bars per level
+            palette = ["#4477aa", "#cc3311", "#228833", "#eeaa33",
+                       "#aa3377", "#66ccee", "#bbbbbb", "#000000"]
+            head[2] = (f'<text x="{width/2}" y="26" text-anchor="middle" '
+                       f'font-family="sans-serif" font-size="16">'
+                       f'{esc(cat["columns"][1])} share within '
+                       f'{esc(cat["columns"][0])} (row %)</text>')
+            rows_n = len(cat["row_levels"])
+            slot = plot_h / max(1, rows_n)
+            bar_h = min(44.0, slot * 0.55)
+            for i, (lvl, counts) in enumerate(
+                    zip(cat["row_levels"], cat["table"])):
+                rn = sum(counts) or 1
+                y0 = top + slot * i + (slot - bar_h) / 2
+                head.append(f'<text x="{left-8}" y="{y0 + bar_h/2 + 4:.1f}" '
+                            f'text-anchor="end" font-family="sans-serif" '
+                            f'font-size="12">{esc(lvl)} (n={rn})</text>')
+                x0 = float(left)
+                for j, c in enumerate(counts):
+                    w = plot_w * c / rn
+                    if w > 0:
+                        head.append(
+                            f'<rect x="{x0:.1f}" y="{y0:.1f}" '
+                            f'width="{w:.1f}" height="{bar_h:.1f}" '
+                            f'fill="{palette[j % len(palette)]}"/>')
+                        if w > 46:
+                            head.append(
+                                f'<text x="{x0 + w/2:.1f}" '
+                                f'y="{y0 + bar_h/2 + 4:.1f}" '
+                                f'text-anchor="middle" '
+                                f'font-family="sans-serif" font-size="11" '
+                                f'fill="white">{100.0*c/rn:.1f}%</text>')
+                    x0 += w
+            lx = left
+            for j, cl in enumerate(cat["col_levels"]):
+                head.append(f'<rect x="{lx}" y="{height-34}" width="12" '
+                            f'height="12" '
+                            f'fill="{palette[j % len(palette)]}"/>')
+                head.append(f'<text x="{lx+16}" y="{height-24}" '
+                            f'font-family="sans-serif" font-size="11">'
+                            f'{esc(cl)}</text>')
+                lx += 24 + 9 * len(str(cl))
+            head.append(f'<text x="{left}" y="{height-8}" '
+                        'font-family="sans-serif" font-size="11" '
+                        'fill="#555">Generated by stats_analysis.py from '
+                        'stats_results.json.</text>')
+            head.append("</svg>")
+            return "\n".join(head)
         head.append(f'<text x="{width/2}" y="{height/2}" '
                     'text-anchor="middle" font-family="sans-serif">'
                     'No group descriptives available</text></svg>')
@@ -3402,6 +3615,41 @@ def self_test():
             check("v2_sensitivity_and_dq_present",
                   bool(results.get("sensitivity_checks"))
                   and bool(results.get("data_quality_checks")))
+            # v4: categorical-only data -> chi-square/Fisher is PRIMARY
+            # (previously no_analysis despite a clean 2x2 table)
+            cat_path = os.path.join(tmp, "categorical_only.csv")
+            with open(cat_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["outcome", "group"])
+                w.writerows([["cured", "treatment"]] * 40
+                            + [["not", "treatment"]] * 10
+                            + [["cured", "control"]] * 15
+                            + [["not", "control"]] * 35)
+            res_cat = run_analysis(cat_path)
+            check("v4_categorical_only_primary",
+                  res_cat["status"] == "ok"
+                  and res_cat["primary_test"] is not None
+                  and "Chi-square" in res_cat["primary_test"]["test"]
+                  and res_cat["primary_test"]["p_value"] < 0.001
+                  and res_cat["primary_test"]["effect_size"]["ci95"]
+                  is not None
+                  and res_cat["variables"]["target"] == "outcome")
+            # scipy-free known value: chi2 for [[15,35],[40,10]] = 25.25
+            check("v4_categorical_chi2_value",
+                  abs(res_cat["primary_test"]["statistic"]
+                      - 25.252525252525253) < 1e-9)
+            cat_small = os.path.join(tmp, "categorical_small.csv")
+            with open(cat_small, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["outcome", "group"])
+                w.writerows([["yes", "A"]] * 3 + [["no", "A"]] * 7
+                            + [["yes", "B"]] * 8 + [["no", "B"]] * 2)
+            res_f = run_analysis(cat_small)
+            check("v4_categorical_fisher_primary",
+                  res_f["status"] == "ok"
+                  and "Fisher" in res_f["primary_test"]["test"]
+                  and abs(res_f["primary_test"]["p_value"]
+                          - fisher_exact_2x2([[7, 3], [2, 8]])) < 1e-12)
     print(f"self-test: {'ALL PASSED' if not failures else failures}")
     return 0 if not failures else 1
 
