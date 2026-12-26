@@ -3,7 +3,7 @@ name: statistical-analysis-interpretation
 description: Turn unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, nested dirs, any encoding/delimiter) into a complete, auditable statistical analysis. Use when asked to analyze data statistically, compare groups, test a hypothesis, choose a statistical test, compute effect sizes/confidence intervals/p-values, correlate variables, fit a regression, or interpret results. Step 1 is one deterministic stdlib-only baseline command (assumption checks, decision-table test choice with rationale + rejected alternative, effect size + 95% CI + exact p, Holm-corrected post-hoc, sensitivity and data-quality checks, figure, contract-complete result.json, degrading to partial instead of crashing); step 2 is a mandatory task-specific check that the variables/design actually match the task's question, rerunning with explicit flags if not, and landing a short task-worded interpretation in the report. Never invents data, units, sample sizes, or significance.
 ---
 
-# Statistical Analysis & Interpretation Skill (v3, baseline + refinement)
+# Statistical Analysis & Interpretation Skill (v4, baseline + refinement)
 
 ## STEP 1 — safety baseline: run this one command first, before reading anything else
 
@@ -176,7 +176,7 @@ variances.
 | k>2, normal, equal variance | One-way ANOVA | eta² (+omega²), bootstrap CI | pairwise Student t, Holm |
 | Numeric × numeric | Pearson or Spearman by normality | r/rho, Fisher-z CI | other as sensitivity |
 | Numeric target, numeric predictors | OLS (exploratory, scaled solve) | R² (+adjusted, CI), beta, coef CIs | VIF, BP, HC3, Cook's D |
-| Categorical × categorical | Chi-square (Fisher if 2×2/small expected) | Cramér's V, bootstrap CI | — |
+| Categorical × categorical (incl. no numeric column at all) | Chi-square as PRIMARY test (Fisher exact primary if 2×2 expected <5) | Cramér's V, bootstrap CI | contingency table counts + row % in report/table, proportion-bar figure |
 | No group column | OLS overall F promoted to primary | R² | correlation supporting |
 | <2 usable groups / zero variance | **no test** — descriptives only | — | partial + limits |
 
