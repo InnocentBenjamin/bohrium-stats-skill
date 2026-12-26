@@ -1,11 +1,11 @@
 ---
 name: statistical-analysis-interpretation
-description: Turn unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, nested dirs, any encoding/delimiter) into a complete, auditable statistical analysis. Use when asked to analyze data statistically, compare groups, test a hypothesis, choose a statistical test, compute effect sizes/confidence intervals/p-values, correlate variables, fit a regression, or interpret results. One deterministic stdlib-only command does assumption checks (normality incl. bimodality, variance homogeneity), decision-table test choice with rationale + rejected alternative, effect size + 95% CI + exact p for every primary/post-hoc comparison, Holm-corrected post-hoc, sensitivity checks, data-quality checks, figure, and a contract-complete result.json — degrading to partial with limits instead of crashing. Never invents data, units, sample sizes, or significance.
+description: Turn unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, nested dirs, any encoding/delimiter) into a complete, auditable statistical analysis. Use when asked to analyze data statistically, compare groups, test a hypothesis, choose a statistical test, compute effect sizes/confidence intervals/p-values, correlate variables, fit a regression, or interpret results. Step 1 is one deterministic stdlib-only baseline command (assumption checks, decision-table test choice with rationale + rejected alternative, effect size + 95% CI + exact p, Holm-corrected post-hoc, sensitivity and data-quality checks, figure, contract-complete result.json, degrading to partial instead of crashing); step 2 is a mandatory task-specific check that the variables/design actually match the task's question, rerunning with explicit flags if not, and landing a short task-worded interpretation in the report. Never invents data, units, sample sizes, or significance.
 ---
 
-# Statistical Analysis & Interpretation Skill (v2, crash-proof)
+# Statistical Analysis & Interpretation Skill (v3, baseline + refinement)
 
-## FIRST ACTION — run this one command, before reading anything else
+## STEP 1 — safety baseline: run this one command first, before reading anything else
 
 ```bash
 mkdir -p /app/work /app/output
@@ -13,7 +13,9 @@ python3 /skills/weekly-skill/scripts/stats_analysis.py --input /input --output /
 python3 /app/output/validate_output.py --input /input --output /app/output; cat /app/output/result.json
 ```
 
-That is the whole job. The engine auto-discovers `case.json`/`task.md`
+That command is only the safety baseline — a valid delivery now exists
+whatever happens next — **not** the finished job; step 2 below is
+mandatory before any final answer. The engine auto-discovers `case.json`/`task.md`
 and the data file anywhere under `/input` (nested dirs OK;
 csv/tsv/txt/json/jsonl/xlsx/sqlite), tolerates encoding
 (utf-8/gb18030/latin-1), delimiter (` , ; \t |`), decimal commas,
@@ -23,8 +25,9 @@ salvaged). It **always** writes `/app/output/result.json` with
 `case_id` + every `output_contract` field filled with substantive
 content (never a bare "see report.md" pointer) — even on bad/empty
 input (`status: partial`, error in `limits`, no fabricated numbers).
-It exits 0 whenever result.json exists. Do not hand-compute, hand-copy,
-or edit any number; answer using only result.json/report.md.
+It exits 0 whenever result.json exists. Do not hand-compute or edit
+any engine number; every number you quote must be copied verbatim
+from result.json/report.md/stats_results.json.
 
 **If both script paths are missing**, find it:
 `find / -name stats_analysis.py 2>/dev/null | head` and run that path
@@ -42,7 +45,61 @@ design), `--alpha`, `--correction holm|bonferroni|bh`, `--table`
 (SQLite table / xlsx sheet). Task-text cues (named target/group,
 alpha, correction, paired) are also parsed automatically.
 
-## What the one command produces (all same-source, no hand transcription)
+## STEP 2 — mandatory task-specific refinement check (never skip)
+
+The baseline report is a generic statistical audit; it does not know
+whether it answered *this* task. Before finishing, do all five checks
+(reading + at most one flagged rerun — this is minutes, not a redo):
+
+1. **Read the actual question now**: `/input/task.md` (or wherever
+   step 1 found it) + `case.json` contract fields, against
+   `/app/output/stats_results.json` (`variables` incl.
+   `selection_rules`, `primary_test`, `sensitivity_checks`,
+   `data_quality_checks`, `limits`). List the task's question and
+   every sub-question it asks.
+2. **Role/design audit**: does target/group/predictor/table/paired/
+   alpha/correction match what the task asks? Red flags: an ID/index/
+   code column used as a variable; `selection_rules` saying fallback /
+   largest-eta² / post-selection; a paired or repeated-measures design
+   treated as independent; wrong SQLite table/xlsx sheet. Any mismatch
+   ⇒ rerun the *same engine* with explicit flags into a scratch dir,
+   validate there, and adopt it only if it validates (or the baseline
+   was partial and the rerun has a primary test); otherwise keep the
+   baseline and state the mismatch in check 5. Never argue a mismatch
+   away, and never change test/alpha/data because a p-value or a
+   sensitivity check looks better.
+   ```bash
+   python3 /app/output/stats_analysis.py --input /input \
+     --output /app/work/refined --target <col> --group <col>  # + flags as needed
+   python3 /app/work/refined/validate_output.py --input /input --output /app/work/refined
+   cp -a /app/work/refined/. /app/output/   # only if the rerun is adopted
+   ```
+3. **Direction + practical meaning**: state in the task's own terms
+   which group is higher (or the sign of the association), what the
+   effect size + 95% CI mean at this magnitude/unit, and — if
+   non-significant — whether the CI excludes practically important
+   effects or is simply too wide to tell. If the task asks a one-sided
+   question but the test is two-sided, say so explicitly.
+4. **Fragility verdict**: name the specific anomalies actually present
+   (missing/duplicates/outliers/small group/heteroscedasticity/VIF/
+   Cook's D — only those reported) and whether each sensitivity check
+   leaves the conclusion unchanged or changes it. If a check changes
+   the conclusion or variable selection was exploratory fallback,
+   downgrade your wording to exploratory/fragile; do not hand-edit
+   `status`.
+5. **Land it in the deliverable**: append at most ~12 lines headed
+   `## Task-specific interpretation & check` to
+   `/app/output/report.md`, answering each sub-question from check 1
+   using checks 2–4, numbers quoted verbatim only (no new computed
+   numbers, percentages, or p-values; no "proves/causes" language).
+   Then rerun `validate_output.py --input /input --output /app/output`;
+   if it now fails, fix or remove only your appended text, never the
+   engine's numbers or result.json. Repeat the same interpretation in
+   your final answer — a file list alone is not an answer. If status
+   is partial/no_analysis, still do this step: state exactly what is
+   missing and what would be needed; invent nothing to fill the gap.
+
+## What step 1 produces (all same-source, no hand transcription)
 
 - **report.md** — Key findings first (direct answer: named test +
   statistic + df + exact p + effect size + 95% CI; why this method;
@@ -95,6 +152,9 @@ alpha, correction, paired) are also parsed automatically.
 8. **Interpretation boundaries always.** Association ≠ causation;
    non-significant ≠ no effect (read the CI); generalize only to
    populations resembling the sample.
+9. **Baseline ≠ finished.** No final answer before step 2's five
+   checks; the only permitted edits are flagged engine reruns and the
+   appended task-specific section.
 
 ## Decision table (first matching row wins)
 

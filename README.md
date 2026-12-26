@@ -1,9 +1,10 @@
 # statistical-analysis-interpretation
 
-玻尔挑战赛北化分站第二期「统计分析与结果解读」参赛 Skill 包（v2，
-防崩版；v1 得分 68/100 后针对性改版）。
+玻尔挑战赛北化分站第二期「统计分析与结果解读」参赛 Skill 包（v3；
+v1 68、v2 防崩版 72 后针对性改版）。
 
-一条命令把陌生 schema 的科研表格数据变成完整、可审计的统计分析：
+一条命令先作安全打底、再强制第二步贴题精修核对，把陌生 schema
+的科研表格数据变成完整、可审计的统计分析：
 自动发现 case.json/task.md 与数据文件（嵌套目录、
 CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite，编码/分隔符/小数逗号容错）→
 假设校验（Anderson-Darling 正态性含偏度/峰度/双峰系数、
@@ -40,8 +41,9 @@ python3 scripts/effect_size.py --data examples/concrete_like.csv
 
 ## 结构（16 个文本文件）
 
-- `SKILL.md` — Skill 本体：第一步一条命令、硬规则、决策表、数值方法
-- `SUBMISSION.md` — 参赛说明（好任务/好作品/好效果、v2 改版与验证状态）
+- `SKILL.md` — Skill 本体：第一步一条命令打底、第二步强制精修核对、
+  硬规则、决策表、数值方法
+- `SUBMISSION.md` — 参赛说明（好任务/好作品/好效果、v2/v3 改版与验证状态）
 - `scripts/stats_analysis.py` — 零依赖（纯标准库，不用 numpy/scipy，
   各环境结果一致）主引擎：`--input/--output` 一键案例模式 /
   `--profile` / `--list-tables` / `--extract` / `--describe` /
