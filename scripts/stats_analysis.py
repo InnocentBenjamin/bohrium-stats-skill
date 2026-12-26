@@ -500,15 +500,16 @@ def mann_whitney(a, b, alpha=0.05, bootstrap=True, reps=None):
                             "magnitude": effect_magnitude_r(r_rb)}}
 
 
-def paired_tests(a, b, alpha=0.05):
-    """Paired design: choose paired t vs Wilcoxon by normality of diffs."""
+def paired_tests(a, b, alpha=0.05, force=None):
+    """Paired design: choose paired t vs Wilcoxon by normality of diffs.
+    force='wilcoxon'|'t' overrides the choice (sensitivity counterpart)."""
     diffs = [x - y for x, y in zip(a, b)]
     n = len(diffs)
     ad = anderson_darling_normal(diffs)
     d = describe_values(diffs)
     nonnormal = (ad["p_value"] is not None and ad["p_value"] < alpha) or \
         (d.get("skewness") is not None and abs(d["skewness"]) > 1.0)
-    if nonnormal or n < 8:
+    if force == "wilcoxon" or (force != "t" and (nonnormal or n < 8)):
         nz = [x for x in diffs if x != 0]
         r, ties = ranks([abs(x) for x in nz])
         w_plus = sum(ri for ri, x in zip(r, nz) if x > 0)
@@ -2298,6 +2299,20 @@ def _sensitivity_checks(results, rows, group, target, usable_groups,
                       f"{eff.get('name')} = {fmt(eff.get('value'))} "
                       f"(95% CI {fmt_ci(eff.get('ci95'))})."})
 
+    # paired primary: counterpart is the OTHER paired test; dedup/
+    # trimmed independent reruns would break the pairing, so stop here
+    if (results.get("variables") or {}).get("paired") \
+            and len(groups) == 2 and ("Paired" in primary["test"]
+                                      or "Wilcoxon" in primary["test"]):
+        try:
+            force = "wilcoxon" if "Paired" in primary["test"] else "t"
+            record(f"paired counterpart ({force})",
+                   paired_tests(groups[0], groups[1], alpha, force=force))
+        except Exception as e:
+            checks.append({"check": "paired counterpart",
+                           "detail": f"could not run: {e}",
+                           "conclusion_unchanged": True})
+        return checks
     # counterpart family: rank <-> parametric
     try:
         if "Mann-Whitney" in primary["test"]:
@@ -2366,9 +2381,75 @@ def _sensitivity_checks(results, rows, group, target, usable_groups,
     return checks
 
 
+def _paired_id_alignment(columns, rows, group, target, group_names):
+    """Long-format paired data: align the two group levels by a subject
+    ID column instead of by row order (row order is meaningless when
+    the table is shuffled/sorted differently). Returns
+    (id_column, {level: aligned values}) or (None, None). A candidate
+    column qualifies only if most subjects appear exactly once in each
+    level, which excludes sex/site-type columns by construction."""
+    if len(group_names) != 2:
+        return None, None
+    id_hints = ("id", "subject", "patient", "participant", "编号",
+                "受试", "患者", "个体", "样本号")
+    cands = [c for c in columns if c not in (group, target)]
+    cands.sort(key=lambda c: 0 if any(h in c.lower() for h in id_hints)
+               else 1)
+    g0, g1 = group_names
+    for col in cands:
+        by_id = {}
+        order = []
+        for r in rows:
+            if _is_missing(r.get(col)) or _is_missing(r.get(group)):
+                continue
+            val = _to_float(r.get(target))
+            if val is None:
+                continue
+            key = str(r.get(col))
+            if key not in by_id:
+                by_id[key] = {}
+                order.append(key)
+            lvl = str(r.get(group))
+            if lvl in by_id[key]:
+                by_id[key][lvl] = None  # duplicate within level: unusable
+            else:
+                by_id[key][lvl] = val
+        paired_ids = [k for k in order
+                      if by_id[k].get(g0) is not None
+                      and by_id[k].get(g1) is not None]
+        n_min = min(sum(1 for r in rows if str(r.get(group)) == g0),
+                    sum(1 for r in rows if str(r.get(group)) == g1))
+        if len(paired_ids) >= 5 and len(paired_ids) >= 0.8 * n_min:
+            return col, {g0: [by_id[k][g0] for k in paired_ids],
+                         g1: [by_id[k][g1] for k in paired_ids]}
+    return None, None
+
+
+def _pre_post_pair(numeric_cols):
+    """Wide-format paired columns: (pre_col, post_col) by name hints,
+    token-aware so 'pressure' does not match 'pre'."""
+    def tokens(c):
+        return [t for t in re.split(r"[^a-z]+", c.lower()) if t]
+    pre_hints = {"before", "pre", "baseline", "initial", "first"}
+    post_hints = {"after", "post", "followup", "final", "second"}
+    pre = [c for c in numeric_cols
+           if pre_hints & set(tokens(c)) or "前" in c or "基线" in c]
+    post = [c for c in numeric_cols
+            if post_hints & set(tokens(c)) or "后" in c or "随访" in c]
+    for a in pre:
+        for b in post:
+            if a != b:
+                return a, b
+    return None
+
+
 def run_analysis(data_path, table=None, target=None, group=None,
                  predictor=None, paired=False, alpha=0.05,
                  correction="holm", task_text=""):
+    if task_text and not paired:
+        # paired/before-after signal in the task text counts at every
+        # entry point, not only in --input mode
+        paired = _task_overrides(task_text)[2]
     columns, rows, meta = read_table(data_path, table, task_text)
     prof = profile(columns, rows)
     target, group, predictor, rules = select_variables(
@@ -2576,8 +2657,36 @@ def run_analysis(data_path, table=None, target=None, group=None,
             small = [k for k in group_values if k not in usable_groups]
             limits.append(f"group(s) {small} have n < 3 and are excluded "
                           "from the primary test (descriptives retained)")
+        test_groups = usable_groups
+        if paired and len(usable_groups) == 2:
+            id_col, aligned = _paired_id_alignment(
+                columns, rows, group, target, list(usable_groups))
+            if aligned:
+                test_groups = aligned
+                usable_groups = aligned
+                rules.append(
+                    f"paired alignment: pairs matched by {id_col} "
+                    f"({len(next(iter(aligned.values())))} complete "
+                    "pairs), not by row order")
+            elif len(usable_groups[list(usable_groups)[0]]) != \
+                    len(usable_groups[list(usable_groups)[1]]):
+                limits.append(
+                    "paired design but no subject ID column found and "
+                    "group sizes differ; pairs formed by row order "
+                    "within group up to the smaller n — verify the "
+                    "pairing before trusting the paired result")
+            else:
+                rules.append(
+                    "paired alignment: no subject ID column found; "
+                    "pairs formed by row order within group (assumes "
+                    "rows are in matched subject order)")
         primary, rationale, rejected, assumptions = choose_group_test(
-            usable_groups, alpha, paired=paired)
+            test_groups, alpha, paired=paired)
+        if paired and len(test_groups) == 2:
+            rationale += ("; pairs aligned as recorded in selection "
+                          "rules; difference = first-listed level "
+                          f"({list(test_groups)[0]}) minus second "
+                          f"({list(test_groups)[1]})")
         results["primary_test"] = primary
         results["assumption_checks"] = assumptions
         results["method_selection"] = {
@@ -2598,8 +2707,72 @@ def run_analysis(data_path, table=None, target=None, group=None,
         limits.append("fewer than two groups with n >= 3; no group test "
                       "performed, descriptive statistics only")
     else:
-        limits.append("no group column detected; no group comparison "
-                      "performed")
+        # Wide-format paired design (before/after columns, no group
+        # column): the paired test is primary, not OLS R^2 of after
+        # on before. Trigger is narrow: explicit paired/before-after
+        # signal AND (pre/post-named columns OR exactly two numeric
+        # columns), so ordinary regression data is untouched.
+        wide_pair = None
+        if paired and not degenerate:
+            wide_pair = _pre_post_pair(prof["numeric_columns"])
+            if wide_pair is None and predictor is not None \
+                    and len(prof["numeric_columns"]) == 2:
+                wide_pair = (predictor, target)
+        wide_done = False
+        if wide_pair:
+            pre_col, post_col = wide_pair
+            pairs = [(_to_float(r.get(pre_col)),
+                      _to_float(r.get(post_col))) for r in rows]
+            pairs = [(a, b) for a, b in pairs
+                     if a is not None and b is not None]
+            diffs = [b - a for a, b in pairs]
+            if len(pairs) >= 5 and any(d != 0 for d in diffs):
+                primary = paired_tests([b for _, b in pairs],
+                                       [a for a, _ in pairs], alpha)
+                if primary["effect_size"].get("ci95") is not None:
+                    wide_done = True
+                    results["primary_test"] = primary
+                    results["variables"]["target"] = post_col
+                    results["variables"]["predictor"] = pre_col
+                    target, predictor = post_col, pre_col
+                    rules.append(
+                        f"paired wide format: {pre_col} -> {post_col} "
+                        f"({len(pairs)} complete pairs, difference = "
+                        f"{post_col} - {pre_col}); paired test is "
+                        "primary, regression/correlation secondary")
+                    results["descriptive"]["by_group"] = {
+                        pre_col: describe_values([a for a, _ in pairs],
+                                                 alpha),
+                        post_col: describe_values([b for _, b in pairs],
+                                                  alpha)}
+                    usable_groups = {
+                        post_col: [b for _, b in pairs],
+                        pre_col: [a for a, _ in pairs]}
+                    results["data_quality"]["rows_used_primary"] = \
+                        len(pairs)
+                    results["assumption_checks"] = {
+                        "paired_differences_normality":
+                            primary.get("assumption", {}).get(
+                                "differences_normality")}
+                    results["method_selection"] = {
+                        "chosen": primary["test"],
+                        "rationale": (
+                            "paired before/after design in wide format "
+                            f"({pre_col} vs {post_col}, {len(pairs)} "
+                            "complete pairs); normality of the paired "
+                            "differences decides paired t vs Wilcoxon "
+                            "signed-rank"),
+                        "rejected_alternative": (
+                            "independent-samples test or OLS R^2 of "
+                            "after on before (ignores pairing / answers "
+                            "association, not change)")}
+                    results["multiple_comparison"] = {
+                        "family": "single primary comparison; no "
+                                  "correction required",
+                        "method": "none", "m": 1}
+        if not wide_done:
+            limits.append("no group column detected; no group "
+                          "comparison performed")
     try:
         # correlation target vs predictor
         if predictor is not None:
@@ -2750,7 +2923,7 @@ def run_analysis(data_path, table=None, target=None, group=None,
     try:
         results["sensitivity_checks"] = _sensitivity_checks(
             results, rows, group, target,
-            usable_groups if group is not None else {}, alpha, correction)
+            usable_groups, alpha, correction)
     except Exception as e:
         results["module_errors"].append(f"sensitivity: {e}")
     if results["method_selection"] is None:
@@ -3193,6 +3366,16 @@ def _task_overrides(task_text):
         correction = "holm"
     paired = bool(re.search(r"\bpaired\b|配对", low)) and \
         not re.search(r"\bunpaired\b|非配对", low)
+    if not paired and not re.search(
+            r"\bunpaired\b|非配对|independent samples|独立样本", low):
+        # before/after wording is a paired design even when the word
+        # "paired" never appears (pre/post columns or long format)
+        paired = bool(
+            (re.search(r"\bbefore\b", low) and re.search(r"\bafter\b", low))
+            or (re.search(r"\bpre[-_ ]", low)
+                and re.search(r"\bpost[-_ ]", low))
+            or ("baseline" in low and "follow" in low)
+            or "前后" in low)
     return alpha, correction, paired
 
 
@@ -3650,6 +3833,49 @@ def self_test():
                   and "Fisher" in res_f["primary_test"]["test"]
                   and abs(res_f["primary_test"]["p_value"]
                           - fisher_exact_2x2([[7, 3], [2, 8]])) < 1e-12)
+            # v5: paired design correctness (wide + long shuffled + ID)
+            check("v5_before_after_task_detection",
+                  _task_overrides("scores before and after training")[2]
+                  and not _task_overrides(
+                      "independent samples before and after")[2])
+            rp = random.Random(21)
+            wide_path = os.path.join(tmp, "paired_wide.csv")
+            with open(wide_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["before", "after"])
+                for _ in range(30):
+                    base_v = rp.gauss(10, 2)
+                    w.writerow([round(base_v, 4),
+                                round(base_v + rp.gauss(1, 0.5), 4)])
+            res_w = run_analysis(
+                wide_path, task_text="Paired before-after measurements; "
+                                     "did scores change?")
+            check("v5_paired_wide_primary",
+                  res_w["status"] == "ok"
+                  and res_w["primary_test"]["test"] in
+                  ("Paired t-test", "Wilcoxon signed-rank test")
+                  and res_w["primary_test"]["p_value"] < 0.001)
+            long_rows = []
+            rp2 = random.Random(21)
+            for i in range(30):
+                base_v = rp2.gauss(10, 2)
+                long_rows.append([i, round(base_v, 4), "before"])
+                long_rows.append(
+                    [i, round(base_v + rp2.gauss(1, 0.5), 4), "after"])
+            rp2.shuffle(long_rows)
+            long_path = os.path.join(tmp, "paired_long.csv")
+            with open(long_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["id", "score", "time"])
+                w.writerows(long_rows)
+            res_l = run_analysis(
+                long_path, task_text="Paired before-after measurements "
+                                     "on the same subjects (id).")
+            check("v5_paired_long_id_alignment",
+                  res_l["status"] == "ok"
+                  and res_l["primary_test"]["p_value"] < 0.001
+                  and any("matched by id" in r for r in
+                          res_l["variables"]["selection_rules"]))
     print(f"self-test: {'ALL PASSED' if not failures else failures}")
     return 0 if not failures else 1
 
